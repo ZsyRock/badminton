@@ -72,6 +72,24 @@ def test_parse_run_log_includes_account_c_confirmation(tmp_path):
     )
 
 
+def test_parse_run_log_freezes_booking_owner_email(tmp_path):
+    log_path = tmp_path / "book-badminton-20261106-235931.log"
+    write_log(
+        log_path,
+        [
+            "2026-11-06 23:59:31 | INFO | Configured booking accounts: 账号A",
+            "2026-11-06 23:59:31 | INFO | [账号A] Target booking date is 15/11/2026",
+            "2026-11-06 23:59:31 | INFO | [账号A] Booking owner email is owner@soton.ac.uk",
+            "2026-11-07 00:00:09 | INFO | [账号A] Success: confirmed booking for 18:00 Jubilee Court 1",
+        ],
+    )
+
+    result = parse_run_log(log_path)[0]
+
+    assert result.booking is not None
+    assert result.booking.recipient == "owner@soton.ac.uk"
+
+
 def test_collect_confirmed_bookings_deduplicates_log_entries(tmp_path):
     lines = [
         "2026-07-20 00:00:00 | INFO | [账号A] Target booking date is 28/07/2026",
@@ -284,6 +302,50 @@ def test_build_report_marks_any_consecutive_booked_cells_green_only():
     assert '<tr style="background:#fff2cc">' not in html_body
 
 
+def test_build_report_marks_current_account_index_and_retired_owner_as_none():
+    report_date = date(2026, 11, 10)
+    bookings = (
+        ConfirmedBooking(
+            report_date,
+            "账号A",
+            "18:00",
+            1,
+            "current-a@soton.ac.uk",
+            "live",
+        ),
+        ConfirmedBooking(
+            report_date,
+            "账号B",
+            "18:00",
+            2,
+            "retired-b@soton.ac.uk",
+            "live",
+        ),
+        ConfirmedBooking(
+            report_date,
+            "账号B",
+            "17:00",
+            3,
+            "current-b@soton.ac.uk",
+            "live",
+        ),
+    )
+
+    _, plain_body, html_body = build_report(
+        (),
+        bookings,
+        report_date,
+        active_account_recipients={
+            "账号A": "current-a@soton.ac.uk",
+            "账号B": "current-b@soton.ac.uk",
+        },
+    )
+
+    assert "18:00: Court 1(A) + 2(none)" in plain_body
+    assert "Court 1(A) + 2(none)" in html_body
+    assert "17:00: Court 3(B)" in plain_body
+
+
 def test_build_report_table_runs_from_15_to_19_only():
     report_date = date(2026, 7, 20)
 
@@ -297,6 +359,84 @@ def test_build_report_table_runs_from_15_to_19_only():
     assert ">20:00</th>" not in html_body
     assert "20:00:" not in plain_body
     assert ">21:00</th>" not in html_body
+    assert "gap</th>" not in html_body
+
+
+def test_build_report_inserts_gap_band_between_nonconsecutive_time_columns():
+    report_date = date(2026, 11, 19)
+    bookings = (
+        ConfirmedBooking(
+            report_date,
+            "账号A",
+            "12:00",
+            1,
+            "owner@soton.ac.uk",
+            "live",
+        ),
+        ConfirmedBooking(
+            report_date,
+            "账号B",
+            "15:00",
+            2,
+            "owner-b@soton.ac.uk",
+            "live",
+        ),
+    )
+
+    _, plain_body, html_body = build_report((), bookings, report_date)
+
+    assert '>gap</th>' in html_body
+    assert "3h<br>gap</th>" not in html_body
+    assert html_body.count(">⋯</td>") == 1
+    assert "background:#edf1f5" in html_body
+    assert 'class="date-column"' in html_body
+    assert 'class="gap-column"' in html_body
+    assert 'font-size:8px' in html_body
+    assert "12:00: Court 1" in plain_body
+    assert "15:00: Court 2" in plain_body
+
+
+def test_build_report_adds_next_booking_preference_forecast_with_grey_intensity():
+    report_date = date(2026, 11, 12)
+
+    _, plain_body, html_body = build_report(
+        (),
+        (),
+        report_date,
+        preference_forecast={
+            "16:00": ("A",),
+            "18:00": ("B", "C"),
+        },
+        preference_forecast_date=date(2026, 11, 21),
+    )
+
+    assert "Next booking preferences (Sat 21 Nov)" in plain_body
+    assert "16:00: A prefer" in plain_body
+    assert "18:00: B/C prefer" in plain_body
+    assert "background:#e5e7eb" in html_body
+    assert "background:#cbd5e1" in html_body
+    assert "A prefer</td>" in html_body
+    assert "B/C prefer</td>" in html_body
+    assert "Coming slots" in html_body
+    assert 'class="date-column coming-column"' in html_body
+    assert '<span style="color:#475569">Sat 21 Nov</span>' in html_body
+    assert html_body.index("Thu 12 Nov") < html_body.index("Coming slots")
+
+
+def test_build_report_explains_green_and_yellow_cells_below_summary():
+    report_date = date(2026, 11, 19)
+
+    _, plain_body, html_body = build_report((), (), report_date)
+
+    legend = (
+        "Consecutive slots are shown in green; encouraged slots are shown in yellow."
+    )
+    assert plain_body.endswith(legend)
+    assert "Green</span> indicates consecutive slots" in html_body
+    assert "yellow</span> indicates encouraged slots" in html_body
+    assert html_body.index("</tbody></table>") < html_body.index(
+        "Green</span> indicates consecutive slots"
+    )
 
 
 def test_build_report_omits_historical_slots_outside_target_hours_from_table():
@@ -314,6 +454,42 @@ def test_build_report_omits_historical_slots_outside_target_hours_from_table():
     assert ">20:00</th>" not in html_body
     table_html = html_body.split("<h2>Playable Slots Summary</h2>", 1)[1]
     assert "Court 2" not in table_html
+
+
+def test_build_report_includes_live_slot_outside_normal_target_hours():
+    report_date = date(2026, 11, 7)
+    booking = ConfirmedBooking(
+        report_date,
+        "账号A",
+        "20:00",
+        4,
+        "owner@soton.ac.uk",
+        "live",
+    )
+
+    _, plain_body, html_body = build_report((), (booking,), report_date)
+
+    assert "20:00: Court 4" in plain_body
+    assert ">20:00</th>" in html_body
+
+
+def test_build_report_marks_log_fallback_as_unverified_in_english():
+    report_date = date(2026, 11, 7)
+    booking = ConfirmedBooking(report_date, "账号B", "18:00", 2)
+
+    _, plain_body, html_body = build_report(
+        (),
+        (booking,),
+        report_date,
+        unverified_accounts=("账号B",),
+    )
+
+    expected = (
+        "Live verification was unavailable for Account B. Their slots are "
+        "shown from local booking records and are unverified."
+    )
+    assert expected in plain_body
+    assert expected in html_body
 
 
 def test_build_report_merges_multiple_courts_in_the_same_time_cell():

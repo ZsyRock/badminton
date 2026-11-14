@@ -1,10 +1,13 @@
 import asyncio
 import logging
 import re
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import book_badminton
+import booking_attempt_records
+from booking_optouts import BookingDateOptOut
 import pytest
-from datetime import date, datetime
 
 from book_badminton import (
     ACCOUNT_A_KEY,
@@ -36,6 +39,18 @@ from book_badminton import (
     slot_card_text_matches,
     should_use_midnight_prewarm,
 )
+
+
+@pytest.fixture(autouse=True)
+def isolate_booking_attempt_records(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        book_badminton,
+        "save_booking_attempt_record",
+        lambda record: booking_attempt_records.save_booking_attempt_record(
+            record,
+            tmp_path / "attempt-records",
+        ),
+    )
 
 
 class StubLocator:
@@ -303,6 +318,8 @@ def clear_booking_env(monkeypatch):
         "PREFERRED_COURTS",
         "PRIMARY_BOOKING_ENABLED",
         "PRIMARY_BOOKING_TIME",
+        "BOOKING_WEEKDAYS",
+        "BOOKING_TIME_PRIORITY",
         "BOOKING_FALLBACK_TIMES",
         "SECONDARY_BOOKING_ENABLED",
         "SECONDARY_GYM_USERNAME",
@@ -310,14 +327,25 @@ def clear_booking_env(monkeypatch):
         "SECONDARY_PREFERRED_TIMES",
         "SECONDARY_PREFERRED_COURTS",
         "SECONDARY_PRIMARY_BOOKING_TIME",
+        "SECONDARY_BOOKING_WEEKDAYS",
+        "SECONDARY_BOOKING_TIME_PRIORITY",
         "TERTIARY_BOOKING_ENABLED",
         "TERTIARY_GYM_USERNAME",
         "TERTIARY_GYM_PASSWORD",
         "TERTIARY_PREFERRED_TIMES",
         "TERTIARY_PREFERRED_COURTS",
         "TERTIARY_PRIMARY_BOOKING_TIME",
+        "TERTIARY_BOOKING_WEEKDAYS",
+        "TERTIARY_BOOKING_TIME_PRIORITY",
     ):
         monkeypatch.delenv(key, raising=False)
+    for prefix in (
+        "BOOKING_TIME_PRIORITY",
+        "SECONDARY_BOOKING_TIME_PRIORITY",
+        "TERTIARY_BOOKING_TIME_PRIORITY",
+    ):
+        for suffix in book_badminton.WEEKDAY_ENV_SUFFIXES:
+            monkeypatch.delenv(f"{prefix}_{suffix}", raising=False)
 
 
 def test_compute_target_date_uses_europe_london_day_boundary():
@@ -378,6 +406,8 @@ def test_load_config_adds_secondary_and_tertiary_accounts_with_requested_default
         "17:00",
         "18:00",
         "19:00",
+        "20:00",
+        "21:00",
     )
     assert config.accounts[1].search_window_times == config.accounts[0].search_window_times
     assert config.accounts[2].search_window_times == config.accounts[0].search_window_times
@@ -440,6 +470,107 @@ def test_load_config_uses_editable_primary_and_fallback_times(monkeypatch):
 
     assert book_badminton.get_account_primary_time(config.accounts[0]) == "16:00"
     assert config.fallback_times == ("17:00", "15:00")
+    assert config.accounts[0].time_priority == ("16:00", "17:00", "15:00")
+
+
+def test_load_config_uses_account_weekdays_and_exact_time_priority(monkeypatch):
+    monkeypatch.setattr(book_badminton, "load_dotenv", lambda dotenv_path: None)
+    clear_booking_env(monkeypatch)
+    monkeypatch.setenv("GYM_USERNAME", "primary@example.com")
+    monkeypatch.setenv("GYM_PASSWORD", "primary-password")
+    monkeypatch.setenv("BOOKING_WEEKDAYS", "0,2,6")
+    monkeypatch.setenv("BOOKING_TIME_PRIORITY", "19:00,17:00,15:00")
+
+    account = load_config().accounts[0]
+
+    assert account.booking_weekdays == (0, 2, 6)
+    assert account.time_priority == ("19:00", "17:00", "15:00")
+    assert book_badminton.account_is_scheduled_for_target(
+        account,
+        date(2026, 11, 18),
+    )
+    assert not book_badminton.account_is_scheduled_for_target(
+        account,
+        date(2026, 11, 19),
+    )
+
+
+def test_load_config_uses_a_distinct_priority_for_each_target_weekday(monkeypatch):
+    monkeypatch.setattr(book_badminton, "load_dotenv", lambda dotenv_path: None)
+    clear_booking_env(monkeypatch)
+    monkeypatch.setenv("GYM_USERNAME", "primary@example.com")
+    monkeypatch.setenv("GYM_PASSWORD", "primary-password")
+    monkeypatch.setenv("BOOKING_WEEKDAYS", "0,2")
+    monkeypatch.setenv("BOOKING_TIME_PRIORITY", "18:00,17:00")
+    monkeypatch.setenv("BOOKING_TIME_PRIORITY_MON", "16:00,15:00")
+    monkeypatch.setenv("BOOKING_TIME_PRIORITY_WED", "")
+
+    account = load_config().accounts[0]
+    monday = date(2026, 11, 16)
+    wednesday = date(2026, 11, 18)
+
+    assert book_badminton.account_time_priority_for_target(account, monday) == (
+        "16:00",
+        "15:00",
+    )
+    assert book_badminton.account_config_for_target(account, monday).primary_time == (
+        "16:00"
+    )
+    assert not book_badminton.account_is_scheduled_for_target(account, wednesday)
+
+
+def test_higher_account_resolves_shared_hour_before_lower_account_continues():
+    account_a = book_badminton.BookingAccountConfig(
+        key=ACCOUNT_A_KEY,
+        label="账号A",
+        username="a@example.com",
+        password="password",
+        search_window_times=("18:00",),
+        court_priority=(1, 2, 3, 4),
+        time_priority=("18:00",),
+    )
+    account_b = book_badminton.BookingAccountConfig(
+        key=ACCOUNT_B_KEY,
+        label="账号B",
+        username="b@example.com",
+        password="password",
+        search_window_times=("18:00",),
+        court_priority=(1, 2, 3, 4),
+        time_priority=("18:00",),
+    )
+    config = book_badminton.AppConfig(
+        booking_url="https://example.test",
+        timezone_name="Europe/London",
+        headless=True,
+        dry_run=True,
+        debug_pause_seconds=0,
+        target_date_override=None,
+        accounts=(account_a, account_b),
+    )
+    coordinator = book_badminton.BookingCoordinator(date(2026, 11, 18))
+    logger = logging.getLogger("account-priority-test")
+
+    async def scenario():
+        lower_wait = asyncio.create_task(
+            book_badminton.wait_for_higher_priority_accounts(
+                config,
+                coordinator,
+                account_b,
+                "18:00",
+                logger,
+            )
+        )
+        await asyncio.sleep(0)
+        assert not lower_wait.done()
+        book_badminton.publish_phase_selection(
+            coordinator,
+            ACCOUNT_A_KEY,
+            "18:00",
+            book_badminton.SlotPreference("18:00", 1),
+        )
+        await lower_wait
+
+    asyncio.run(scenario())
 
 
 def test_account_attempt_times_are_fixed_for_every_target_weekday():
@@ -448,22 +579,24 @@ def test_account_attempt_times_are_fixed_for_every_target_weekday():
         "19:00",
         "16:00",
         "15:00",
+        "20:00",
+        "21:00",
     )
     assert get_account_attempt_times(ACCOUNT_B_KEY) == (
         "18:00",
         "19:00",
         "16:00",
         "15:00",
+        "20:00",
+        "21:00",
     )
     assert get_account_attempt_times(ACCOUNT_C_KEY) == (
         "17:00",
         "19:00",
         "16:00",
         "15:00",
-    )
-    assert all(
-        "20:00" not in get_account_attempt_times(account_key)
-        for account_key in (ACCOUNT_A_KEY, ACCOUNT_B_KEY, ACCOUNT_C_KEY)
+        "20:00",
+        "21:00",
     )
 
 
@@ -474,6 +607,8 @@ def test_build_search_window_times_always_includes_required_fallback_hours():
         "17:00",
         "18:00",
         "19:00",
+        "20:00",
+        "21:00",
     )
     assert build_search_window_times(ACCOUNT_B_KEY, ("21:00",)) == (
         "15:00",
@@ -481,6 +616,7 @@ def test_build_search_window_times_always_includes_required_fallback_hours():
         "17:00",
         "18:00",
         "19:00",
+        "20:00",
         "21:00",
     )
     assert build_search_window_times(ACCOUNT_C_KEY, ("18:00",)) == (
@@ -489,6 +625,8 @@ def test_build_search_window_times_always_includes_required_fallback_hours():
         "17:00",
         "18:00",
         "19:00",
+        "20:00",
+        "21:00",
     )
 
 
@@ -863,6 +1001,90 @@ def test_open_available_spaces_clicks_only_exact_date_and_validates_url(monkeypa
     assert page.role_calls[0][1].search(
         "Badminton starts on Mon, 31st August, at 06:00 PM: See available spaces"
     )
+
+
+def test_build_direct_calendar_url_uses_exact_activity_and_local_time_in_utc():
+    url = book_badminton.build_direct_calendar_url(
+        "https://soton.gladstonego.cloud/account",
+        date(2026, 8, 31),
+        "Europe/London",
+        ("18:00", "15:00", "19:00"),
+    )
+
+    assert url.startswith(
+        "https://soton.gladstonego.cloud/book/calendar/HIFCASBADM1?"
+    )
+    assert "activityDate=2026-08-31T14%3A00%3A00.000Z" in url
+
+
+def test_direct_calendar_fast_path_falls_back_on_wrong_target_date(monkeypatch):
+    config, account, logger = make_test_booking_context()
+
+    class RedirectedPage:
+        url = "https://example.test/book"
+
+        async def goto(self, *_args, **_kwargs):
+            self.url = (
+                "https://example.test/book/calendar/HIFCASBADM1?"
+                "activityDate=2026-08-30T15%3A00%3A00.000Z"
+            )
+
+    async def no_op(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(book_badminton, "check_for_access_blockers", no_op)
+
+    opened = asyncio.run(
+        book_badminton.try_open_direct_available_spaces(
+            RedirectedPage(),
+            date(2026, 8, 31),
+            config,
+            account,
+            logger,
+        )
+    )
+
+    assert not opened
+
+
+def test_available_content_wait_returns_as_soon_as_priority_button_renders(monkeypatch):
+    config, _account, logger = make_test_booking_context()
+    preferred = SlotPreference("18:00", 1)
+
+    class EarlyButtonPage:
+        def __init__(self):
+            self.button = StubLocator(count=1, visible=True)
+            self.body_reads = 0
+
+        def get_by_role(self, role, name=None):
+            assert role == "button"
+            assert name.search("Book now: for Jubilee Court 1 at 6:00 PM")
+            return self.button
+
+        def locator(self, selector):
+            if selector == "body":
+                self.body_reads += 1
+                raise AssertionError(
+                    "Body polling should not run after the priority button appears"
+                )
+            return StubLocator(count=0, visible=False)
+
+    async def no_op(*_args, **_kwargs):
+        return None
+
+    page = EarlyButtonPage()
+    monkeypatch.setattr(book_badminton, "check_for_access_blockers", no_op)
+
+    asyncio.run(
+        book_badminton.wait_for_available_spaces_content(
+            page,
+            config,
+            logger,
+            priority_preferences=(preferred,),
+        )
+    )
+
+    assert page.body_reads == 0
 
 
 def test_open_available_spaces_stops_on_wrong_calendar_date(monkeypatch):
@@ -3016,6 +3238,89 @@ def test_all_failed_primary_hours_coordinate_15_and_16_with_a_duplicate_court(
     assert all("20:00" not in calls for calls in phase_calls.values())
 
 
+def test_configured_fallback_exhaustion_uses_fixed_18_anchor_expansion(monkeypatch):
+    base_config, account, coordinator, logger = make_retry_test_context(ACCOUNT_A_KEY)
+    config = book_badminton.AppConfig(
+        booking_url=base_config.booking_url,
+        timezone_name=base_config.timezone_name,
+        headless=base_config.headless,
+        dry_run=base_config.dry_run,
+        debug_pause_seconds=base_config.debug_pause_seconds,
+        target_date_override=base_config.target_date_override,
+        accounts=base_config.accounts,
+        fallback_times=("19:00", "17:00", "18:00"),
+    )
+    browser = RetryTestBrowser()
+    phase_calls = []
+
+    async def no_op(*_args, **_kwargs):
+        return None
+
+    async def no_slots(*_args, **kwargs):
+        phase_calls.append(kwargs["phase_name"])
+        return None
+
+    monkeypatch.setattr(book_badminton, "login", no_op)
+    monkeypatch.setattr(book_badminton, "open_booking_search", no_op)
+    monkeypatch.setattr(book_badminton, "search_badminton", no_op)
+    monkeypatch.setattr(book_badminton, "open_available_spaces", no_op)
+    monkeypatch.setattr(book_badminton, "book_best_available_slot", no_slots)
+    monkeypatch.setattr(
+        book_badminton,
+        "log_available_spaces_diagnostics_best_effort",
+        no_op,
+    )
+
+    assert asyncio.run(
+        book_badminton.run_account_booking(
+            browser,
+            config,
+            account,
+            logger,
+            coordinator,
+        )
+    ) == 0
+    assert phase_calls == [
+        "18:00",
+        "19:00",
+        "17:00",
+        "16:00",
+        "20:00",
+        "15:00",
+        "21:00",
+    ]
+
+
+def test_extended_fallback_coordinates_multiple_accounts_into_adjacent_hours():
+    coordinator = book_badminton.BookingCoordinator(target_date=date(2026, 11, 16))
+    completed = {"17:00", "18:00", "19:00"}
+
+    account_a_time = book_badminton.reserve_next_fallback_time(
+        coordinator,
+        ACCOUNT_A_KEY,
+        set(completed),
+        book_badminton.EXTENDED_FALLBACK_TIMES,
+    )
+    account_b_time = book_badminton.reserve_next_fallback_time(
+        coordinator,
+        ACCOUNT_B_KEY,
+        set(completed),
+        book_badminton.EXTENDED_FALLBACK_TIMES,
+    )
+    account_c_time = book_badminton.reserve_next_fallback_time(
+        coordinator,
+        ACCOUNT_C_KEY,
+        set(completed),
+        book_badminton.EXTENDED_FALLBACK_TIMES,
+    )
+
+    assert (account_a_time, account_b_time, account_c_time) == (
+        "16:00",
+        "15:00",
+        "16:00",
+    )
+
+
 def test_full_page_diagnostics_run_once_only_after_all_phases_exhaust(monkeypatch):
     config, account, coordinator, logger = make_retry_test_context(ACCOUNT_C_KEY)
     browser = RetryTestBrowser()
@@ -3054,8 +3359,14 @@ def test_full_page_diagnostics_run_once_only_after_all_phases_exhaust(monkeypatc
     )
 
     assert exit_code == 0
-    assert phase_calls == ["17:00", "16:00", "15:00", "19:00"]
-    assert "20:00" not in phase_calls
+    assert phase_calls == [
+        "17:00",
+        "16:00",
+        "15:00",
+        "19:00",
+        "20:00",
+        "21:00",
+    ]
     assert diagnostic_calls == [True]
     assert len(browser.contexts) == 1
 
@@ -3163,6 +3474,43 @@ def test_retry_round_keeps_only_accounts_without_target_date_confirmation():
     retry_accounts = book_badminton.select_retry_accounts(accounts, confirmed)
 
     assert [account.key for account in retry_accounts] == [ACCOUNT_B_KEY]
+
+
+def test_retry_confirmation_from_replaced_owner_does_not_skip_new_account():
+    _, account, _, _ = make_retry_test_context(ACCOUNT_A_KEY)
+    target_date = date(2026, 11, 16)
+    confirmed = (
+        book_badminton.ConfirmedBooking(
+            target_date,
+            account.label,
+            "18:00",
+            1,
+            "previous-owner@soton.ac.uk",
+        ),
+    )
+
+    assert book_badminton.select_retry_accounts((account,), confirmed) == (account,)
+
+
+def test_owner_date_opt_out_skips_only_that_date():
+    _, account, _, _ = make_retry_test_context(ACCOUNT_A_KEY)
+    target_date = date(2026, 11, 16)
+    opted_out = BookingDateOptOut(
+        account.username,
+        target_date,
+        datetime(2026, 11, 8, 15, 55, tzinfo=ZoneInfo("Europe/London")),
+    )
+
+    assert book_badminton.account_is_opted_out_for_date(
+        account,
+        target_date,
+        (opted_out,),
+    )
+    assert not book_badminton.account_is_opted_out_for_date(
+        account,
+        target_date + timedelta(days=1),
+        (opted_out,),
+    )
 
 
 def test_retry_coordinator_preserves_earlier_round_slots():

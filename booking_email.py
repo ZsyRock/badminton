@@ -12,12 +12,18 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from email.message import EmailMessage
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Mapping
 from zoneinfo import ZoneInfo
 
+from booking_accounts import (
+    account_display_name,
+    account_index_for_label,
+    account_slots,
+    configured_account_labels,
+)
 
 ACCOUNT_LABELS = ("账号A", "账号B", "账号C")
-ACCOUNT_LABEL_PATTERN = r"账号[ABC]"
+ACCOUNT_LABEL_PATTERN = r"账号[A-Z]+"
 DEFAULT_TIMEZONE = "Europe/London"
 MANUAL_BOOKINGS_FILENAME = "manual_bookings.json"
 REPORT_TIMES = ("15:00", "16:00", "17:00", "18:00", "19:00")
@@ -27,6 +33,9 @@ TARGET_DATE_PATTERN = re.compile(
 SUCCESS_PATTERN = re.compile(
     rf"\[({ACCOUNT_LABEL_PATTERN})\].*Success: confirmed booking for "
     r"(\d{2}:\d{2}) Jubilee Court (\d+)"
+)
+RECIPIENT_PATTERN = re.compile(
+    rf"\[({ACCOUNT_LABEL_PATTERN})\].*Booking owner email is ([^\s]+)"
 )
 FAILURE_PATTERN = re.compile(
     rf"\[({ACCOUNT_LABEL_PATTERN})\].*Booking run failed: (.+)"
@@ -47,6 +56,8 @@ class ConfirmedBooking:
     account_label: str
     start_time: str
     court_number: int
+    recipient: str | None = None
+    source: str = "recorded"
 
 
 @dataclass(frozen=True)
@@ -172,11 +183,48 @@ def load_email_settings() -> EmailSettings:
     )
 
 
+def normalize_booking_recipient(value: str | None) -> str | None:
+    """Return one usable account-owner email address, or None."""
+
+    candidate = (value or "").strip()
+    if (
+        not candidate
+        or "\r" in candidate
+        or "\n" in candidate
+        or candidate.count("@") != 1
+        or any(character.isspace() for character in candidate)
+    ):
+        return None
+    local_part, domain = candidate.rsplit("@", 1)
+    if not local_part or "." not in domain or domain.startswith(".") or domain.endswith("."):
+        return None
+    return candidate
+
+
+def active_account_recipients_from_environment() -> dict[str, str]:
+    active: dict[str, str] = {}
+    for slot in account_slots(os.environ):
+        username = normalize_booking_recipient(os.getenv(slot.username_name))
+        raw_enabled = os.getenv(slot.enabled_name)
+        if raw_enabled is None:
+            enabled = True if slot.position == 0 else username is not None
+        else:
+            enabled = raw_enabled.strip().casefold() in {"1", "true", "yes", "on"}
+        if enabled and username is not None:
+            active[slot.account_label] = username
+    return active
+
+
 def parse_run_log(log_path: Path) -> tuple[AccountRunResult, ...]:
     text = log_path.read_text(encoding="utf-8", errors="replace")
     target_dates: dict[str, date] = {}
     bookings: dict[str, ConfirmedBooking] = {}
     details: dict[str, str] = {}
+    recipients = {
+        account_label: recipient
+        for account_label, recipient in RECIPIENT_PATTERN.findall(text)
+        if normalize_booking_recipient(recipient) is not None
+    }
 
     for account_label, raw_date in TARGET_DATE_PATTERN.findall(text):
         target_dates[account_label] = datetime.strptime(raw_date, "%d/%m/%Y").date()
@@ -199,6 +247,7 @@ def parse_run_log(log_path: Path) -> tuple[AccountRunResult, ...]:
             account_label=account_label,
             start_time=start_time,
             court_number=int(court_number),
+            recipient=recipients.get(account_label),
         )
         details[account_label] = "confirmed"
 
@@ -211,6 +260,7 @@ def parse_run_log(log_path: Path) -> tuple[AccountRunResult, ...]:
                 account_label="账号A",
                 start_time=start_time,
                 court_number=int(court_number),
+                recipient=recipients.get("账号A"),
             )
             details["账号A"] = "confirmed"
 
@@ -222,7 +272,11 @@ def parse_run_log(log_path: Path) -> tuple[AccountRunResult, ...]:
         if account_label not in bookings and account_label not in details:
             details[account_label] = "no preferred slot was available"
 
-    labels = [label for label in ACCOUNT_LABELS if label in target_dates or f"[{label}]" in text]
+    labels = [
+        label
+        for label in dict.fromkeys((*configured_account_labels(os.environ), *target_dates))
+        if label in target_dates or f"[{label}]" in text
+    ]
     return tuple(
         AccountRunResult(
             account_label=label,
@@ -237,9 +291,14 @@ def parse_run_log(log_path: Path) -> tuple[AccountRunResult, ...]:
 def _latest_booking_per_account_and_date(
     bookings: Iterable[ConfirmedBooking],
 ) -> tuple[ConfirmedBooking, ...]:
-    latest_by_date_and_account: dict[tuple[date, str], ConfirmedBooking] = {}
+    latest_by_date_and_account: dict[
+        tuple[date, str, str],
+        ConfirmedBooking,
+    ] = {}
     for booking in bookings:
-        key = (booking.booking_date, booking.account_label)
+        recipient = normalize_booking_recipient(booking.recipient)
+        owner_identity = recipient.casefold() if recipient is not None else ""
+        key = (booking.booking_date, booking.account_label, owner_identity)
         latest_by_date_and_account[key] = booking
     return tuple(
         sorted(
@@ -280,11 +339,14 @@ def load_manual_bookings(path: Path) -> tuple[ConfirmedBooking, ...]:
                 "%H:%M",
             ).strftime("%H:%M")
             court_number = int(entry["court_number"])
+            recipient = normalize_booking_recipient(
+                str(entry.get("recipient", ""))
+            )
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError(
                 f"Manual booking correction #{index} has invalid fields"
             ) from exc
-        if account_label not in ACCOUNT_LABELS:
+        if re.fullmatch(ACCOUNT_LABEL_PATTERN, account_label) is None:
             raise ValueError(
                 f"Manual booking correction #{index} has unsupported account "
                 f"label {account_label!r}"
@@ -300,6 +362,7 @@ def load_manual_bookings(path: Path) -> tuple[ConfirmedBooking, ...]:
                 account_label=account_label,
                 start_time=start_time,
                 court_number=court_number,
+                recipient=recipient,
             )
         )
     return _latest_booking_per_account_and_date(bookings)
@@ -387,11 +450,37 @@ def _bookings_by_date_and_time(
     return grouped
 
 
-def _format_slot_cell(bookings: Iterable[ConfirmedBooking]) -> str:
-    court_numbers = sorted({booking.court_number for booking in bookings})
-    if not court_numbers:
+def _format_slot_cell(
+    bookings: Iterable[ConfirmedBooking],
+    active_account_recipients: Mapping[str, str] | None = None,
+) -> str:
+    ordered_bookings = sorted(bookings, key=lambda booking: booking.court_number)
+    if not ordered_bookings:
         return ""
-    return "Court " + " + ".join(str(court_number) for court_number in court_numbers)
+    if active_account_recipients is None:
+        court_numbers = sorted({booking.court_number for booking in ordered_bookings})
+        return "Court " + " + ".join(str(court_number) for court_number in court_numbers)
+
+    owner_indexes = {
+        recipient.casefold(): account_index_for_label(label)
+        for label, raw_recipient in active_account_recipients.items()
+        if (recipient := normalize_booking_recipient(raw_recipient)) is not None
+    }
+    formatted_by_court: dict[int, str] = {}
+    for booking in ordered_bookings:
+        recipient = normalize_booking_recipient(booking.recipient)
+        owner_index = (
+            owner_indexes.get(recipient.casefold(), "none")
+            if recipient is not None
+            else "none"
+        )
+        formatted_by_court[booking.court_number] = (
+            f"{booking.court_number}({owner_index})"
+        )
+    return "Court " + " + ".join(
+        formatted_by_court[court_number]
+        for court_number in sorted(formatted_by_court)
+    )
 
 
 def _time_as_minutes(start_time: str) -> int:
@@ -491,6 +580,19 @@ def _get_consecutive_times(start_times: Iterable[str]) -> set[str]:
     return consecutive
 
 
+def _format_nonconsecutive_gap(
+    earlier_time: str,
+    later_time: str,
+) -> str | None:
+    gap_minutes = _time_as_minutes(later_time) - _time_as_minutes(earlier_time)
+    if gap_minutes <= 60:
+        return None
+    hours, minutes = divmod(gap_minutes, 60)
+    if minutes:
+        return f"{hours}h {minutes}m gap"
+    return f"{hours}h gap"
+
+
 def format_booking_result_html(bookings: Iterable[ConfirmedBooking]) -> str:
     return _join_with_and(_format_booking_result_html_groups(bookings))
 
@@ -524,6 +626,10 @@ def build_report(
     report_date: date,
     timezone_name: str = DEFAULT_TIMEZONE,
     attempted_booking_dates: Iterable[date] = (),
+    unverified_accounts: Iterable[str] = (),
+    active_account_recipients: Mapping[str, str] | None = None,
+    preference_forecast: Mapping[str, Iterable[str]] | None = None,
+    preference_forecast_date: date | None = None,
 ) -> tuple[str, str, str]:
     confirmed_bookings = _latest_booking_per_account_and_date(confirmed_bookings)
     grouped = _bookings_by_date_and_time(confirmed_bookings)
@@ -551,7 +657,21 @@ def build_report(
         report_date + timedelta(days=offset)
         for offset in range((latest_schedule_date - report_date).days + 1)
     ]
-    times = REPORT_TIMES
+    times = tuple(
+        sorted(
+            {
+                *REPORT_TIMES,
+                *(preference_forecast or {}),
+                *(
+                    booking.start_time
+                    for booking in confirmed_bookings
+                    if booking.booking_date >= report_date
+                    and booking.source == "live"
+                ),
+            },
+            key=_time_as_minutes,
+        )
+    )
 
     today_bookings = sorted(
         (
@@ -584,15 +704,87 @@ def build_report(
             "No slots are booked for today.</span>"
         )
     result_prefix = "Today's playable slots are:"
+    unverified_labels = tuple(dict.fromkeys(unverified_accounts))
+    if unverified_labels:
+        display_names = ", ".join(
+            account_display_name(label) for label in unverified_labels
+        )
+        verification_notice = (
+            f"Live verification was unavailable for {display_names}. "
+            "Their slots are shown from local booking records and are unverified."
+        )
+        verification_notice_html = (
+            '<p style="background:#fff2cc;padding:10px 12px">'
+            f"{html.escape(verification_notice)}</p>"
+        )
+    else:
+        verification_notice = ""
+        verification_notice_html = ""
 
     plain_lines = [
         result_prefix,
         *result_detail_lines,
         "",
+        *([verification_notice, ""] if verification_notice else []),
         "Playable Slots Summary",
         "",
     ]
     table_rows: list[str] = []
+    forecast_table_row: str | None = None
+    forecast_plain_line: str | None = None
+    if preference_forecast is not None and preference_forecast_date is not None:
+        forecast_cells: list[str] = []
+        forecast_plain_slots: list[str] = []
+        previous_time: str | None = None
+        grey_by_count = {
+            1: "#e5e7eb",
+            2: "#cbd5e1",
+            3: "#94a3b8",
+        }
+        for start_time in times:
+            if previous_time is not None:
+                gap_label = _format_nonconsecutive_gap(previous_time, start_time)
+                if gap_label is not None:
+                    forecast_cells.append(
+                        '<td class="gap-column" style="width:21px;min-width:0;padding:0;'
+                        'border-left:0;border-right:0;border-top:1px solid #bbb;'
+                        'border-bottom:1px solid #bbb;text-align:center;'
+                        'background:#edf1f5;color:#8b949d;font-size:8px">'
+                        '⋯</td>'
+                    )
+            account_indexes = tuple(
+                dict.fromkeys(preference_forecast.get(start_time, ()))
+            )
+            label = (
+                f"{'/'.join(account_indexes)} prefer"
+                if account_indexes
+                else "—"
+            )
+            cell_colour = grey_by_count.get(
+                min(len(account_indexes), 3),
+                "#ffffff",
+            )
+            text_colour = "#17202a" if len(account_indexes) < 3 else "#0f172a"
+            forecast_plain_slots.append(f"{start_time}: {label}")
+            forecast_cells.append(
+                f'<td class="slot-column" style="padding:8px;border:1px solid #bbb;text-align:center;'
+                f'background:{cell_colour};color:{text_colour};font-weight:700">'
+                f"{html.escape(label)}</td>"
+            )
+            previous_time = start_time
+        forecast_plain_line = (
+            f"Next booking preferences ({preference_forecast_date:%a %d %b}): "
+            + " | ".join(forecast_plain_slots)
+        )
+        forecast_table_row = (
+            '<tr class="forecast-row" style="border-top:3px solid #64748b">'
+            '<td class="date-column coming-column" style="padding:8px;border:1px solid #bbb;'
+            'font-weight:700;background:#f1f5f9">Coming slots<br>'
+            f'<span style="color:#475569">'
+            f"{preference_forecast_date:%a %d %b}</span></td>"
+            + "".join(forecast_cells)
+            + "</tr>"
+        )
     for schedule_date in schedule_dates:
         by_time = grouped.get(schedule_date, {})
         consecutive_times = _get_consecutive_times(
@@ -600,9 +792,26 @@ def build_report(
         )
         plain_slots = []
         html_cells = []
+        previous_time: str | None = None
         for start_time in times:
+            if previous_time is not None:
+                gap_label = _format_nonconsecutive_gap(
+                    previous_time,
+                    start_time,
+                )
+                if gap_label is not None:
+                    html_cells.append(
+                        '<td class="gap-column" style="width:21px;min-width:0;padding:0;'
+                        'border-left:0;border-right:0;border-top:1px solid #bbb;'
+                        'border-bottom:1px solid #bbb;text-align:center;'
+                        'background:#edf1f5;color:#8b949d;font-size:8px">'
+                        '⋯</td>'
+                    )
             slot_bookings = by_time.get(start_time, [])
-            formatted_slot = _format_slot_cell(slot_bookings)
+            formatted_slot = _format_slot_cell(
+                slot_bookings,
+                active_account_recipients,
+            )
             plain_value = formatted_slot or "—"
             html_value = html.escape(formatted_slot) if formatted_slot else "—"
             if start_time in consecutive_times:
@@ -613,33 +822,95 @@ def build_report(
                 cell_colour = "#ffffff"
             plain_slots.append(f"{start_time}: {plain_value}")
             html_cells.append(
-                f'<td style="padding:8px;border:1px solid #bbb;text-align:center;'
+                f'<td class="slot-column" style="padding:8px;border:1px solid #bbb;text-align:center;'
                 f'background:{cell_colour}">{html_value}</td>'
             )
+            previous_time = start_time
 
         plain_lines.append(
             f"{schedule_date:%a %d %b}: " + " | ".join(plain_slots)
         )
         table_rows.append(
             "<tr>"
-            f'<td style="padding:8px;border:1px solid #bbb;white-space:nowrap">{schedule_date:%a %d %b}</td>'
+            f'<td class="date-column" style="padding:8px;border:1px solid #bbb;white-space:nowrap">{schedule_date:%a %d %b}</td>'
             + "".join(html_cells)
             + "</tr>"
         )
 
+    if forecast_plain_line is not None:
+        plain_lines.append(forecast_plain_line)
+    if forecast_table_row is not None:
+        table_rows.append(forecast_table_row)
+
+    header_cells: list[str] = []
+    previous_time = None
+    for start_time in times:
+        if previous_time is not None:
+            gap_label = _format_nonconsecutive_gap(previous_time, start_time)
+            if gap_label is not None:
+                header_cells.append(
+                    '<th class="gap-column" style="width:21px;min-width:0;padding:2px 0;'
+                    'border-left:0;border-right:0;border-top:1px solid #bbb;'
+                    'border-bottom:1px solid #bbb;background:#edf1f5;'
+                    'color:#66717c;font-size:8px;line-height:1.1;'
+                    'white-space:nowrap">gap</th>'
+                )
+        header_cells.append(
+            f'<th class="slot-column" style="padding:8px;border:1px solid #bbb">{start_time}</th>'
+        )
+        previous_time = start_time
+
+    column_elements = ['<col class="date-column">']
+    column_grid_tracks = ["11ch"]
+    previous_time = None
+    for start_time in times:
+        if previous_time is not None and _format_nonconsecutive_gap(
+            previous_time,
+            start_time,
+        ) is not None:
+            column_elements.append('<col class="gap-column">')
+            column_grid_tracks.append("minmax(0,.5fr)")
+        column_elements.append('<col class="slot-column">')
+        column_grid_tracks.append("minmax(0,1fr)")
+        previous_time = start_time
+
+    colour_legend = (
+        "Consecutive slots are shown in green; encouraged slots are shown in yellow."
+    )
+    forecast_legend = (
+        " Darker grey means more active accounts currently share that first preference."
+        if preference_forecast is not None
+        else ""
+    )
+    plain_lines.extend(("", colour_legend))
+    if forecast_legend:
+        plain_lines.append(forecast_legend.strip())
     html_body = (
         '<p style="font-size:20px;line-height:1.6">'
         f"{html.escape(result_prefix)}<br>{result_detail_html}</p>"
-        "<h2>Playable Slots Summary</h2>"
-        '<table style="border-collapse:collapse;font-family:Arial,sans-serif;font-size:14px">'
+        + verification_notice_html
+        + "<h2>Playable Slots Summary</h2>"
+        '<table class="booking-summary-table" '
+        f'style="--summary-grid-columns:{" ".join(column_grid_tracks)};'
+        'border-collapse:collapse;'
+        'font-family:Arial,sans-serif;font-size:14px">'
+        '<colgroup>'
+        + "".join(column_elements)
+        + "</colgroup>"
         '<thead><tr style="background:#d9eaf7">'
-        '<th style="padding:8px;border:1px solid #bbb">Date</th>'
-        + "".join(
-            f'<th style="padding:8px;border:1px solid #bbb">{time}</th>' for time in times
-        )
+        '<th class="date-column" style="padding:8px;border:1px solid #bbb">Date</th>'
+        + "".join(header_cells)
         + "</tr></thead><tbody>"
         + "".join(table_rows)
         + "</tbody></table>"
+        '<p style="margin:10px 0 0;font-family:Arial,sans-serif;font-size:12px;'
+        'color:#555">'
+        '<span style="background:#e2f0d9;padding:2px 5px">Green</span> indicates '
+        'consecutive slots; '
+        '<span style="background:#fff2cc;padding:2px 5px">yellow</span> indicates '
+        "encouraged slots."
+        + forecast_legend
+        + "</p>"
     )
     return subject, "\n".join(plain_lines), html_body
 
@@ -665,6 +936,7 @@ def send_booking_report(
     timezone_name: str,
     logger: logging.Logger,
     recipients_override: Iterable[str] | None = None,
+    active_account_recipients: Mapping[str, str] | None = None,
 ) -> None:
     settings = load_email_settings()
     if recipients_override is not None:
@@ -698,12 +970,28 @@ def send_booking_report(
     )
     attempted_booking_dates = collect_attempted_booking_dates(logs_dir)
     report_date = datetime.now(ZoneInfo(timezone_name)).date()
+    from booking_live import STATE_FILENAME, load_snapshot, reconcile_bookings
+    from booking_optouts import load_booking_date_opt_outs
+
+    try:
+        live_snapshot = load_snapshot(logs_dir.parent / STATE_FILENAME)
+    except ValueError as exc:
+        logger.warning("Ignoring unreadable live-booking state: %s", exc)
+        live_snapshot = None
+    reconciliation = reconcile_bookings(
+        confirmed_bookings,
+        live_snapshot,
+        report_date,
+        load_booking_date_opt_outs(logs_dir.parent / ".booking_date_optouts.json"),
+    )
     subject, plain_body, html_body = build_report(
         run_results,
-        confirmed_bookings,
+        reconciliation.bookings,
         report_date,
         timezone_name,
         attempted_booking_dates=attempted_booking_dates,
+        unverified_accounts=reconciliation.unverified_accounts,
+        active_account_recipients=active_account_recipients,
     )
 
     message = build_email_message(

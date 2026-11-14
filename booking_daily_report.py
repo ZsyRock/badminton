@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
 
 from booking_email import (
+    active_account_recipients_from_environment,
     email_notifications_enabled,
     parse_run_log,
     send_booking_report,
@@ -213,6 +214,7 @@ def send_daily_report(
         effective_timezone,
         effective_logger,
         recipients_override=recipients_override,
+        active_account_recipients=active_account_recipients_from_environment(),
     )
     if sent_delivery_keys is not None:
         sent_delivery_keys.add(delivery_key)

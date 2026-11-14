@@ -18,12 +18,19 @@ from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 
+from booking_accounts import account_slots, configured_account_labels
+from booking_attempt_records import (
+    BookingAttemptRecord,
+    load_booking_attempt_record,
+    load_record_screenshot,
+)
 from booking_email import (
     MANUAL_BOOKINGS_FILENAME,
     ConfirmedBooking,
     EmailSettings,
     collect_confirmed_bookings,
     load_email_settings,
+    normalize_booking_recipient,
 )
 
 
@@ -37,11 +44,6 @@ CANCELLATION_NOTICE = timedelta(hours=4)
 REMINDER_SUMMARY = "Badminton Cancellation DDL (1h left)"
 BOOKING_URL = "https://soton.gladstonego.cloud/account"
 STATE_VERSION = 2
-ACCOUNT_EMAIL_ENV_NAMES = {
-    "账号A": "GYM_USERNAME",
-    "账号B": "SECONDARY_GYM_USERNAME",
-    "账号C": "TERTIARY_GYM_USERNAME",
-}
 
 
 @dataclass(frozen=True)
@@ -90,29 +92,47 @@ def parse_recipient_list(value: str) -> tuple[str, ...]:
 
 def load_account_recipient_map() -> dict[str, str]:
     recipients: dict[str, str] = {}
-    for account_label, environment_name in ACCOUNT_EMAIL_ENV_NAMES.items():
-        configured = os.getenv(environment_name, "").strip()
+    for slot in account_slots(os.environ):
+        configured = os.getenv(slot.username_name, "").strip()
         if not configured:
             continue
-        parsed = parse_recipient_list(configured)
-        if len(parsed) != 1:
-            raise ValueError(
-                f"{environment_name} must contain exactly one account email address"
-            )
-        recipients[account_label] = parsed[0]
+        recipient = normalize_booking_recipient(configured)
+        if recipient is not None:
+            recipients[slot.account_label] = recipient
     return recipients
+
+
+def resolve_reminder_recipient(
+    reminder: SlotReminder,
+    account_recipients: dict[str, str],
+) -> str | None:
+    frozen_recipients = {
+        recipient
+        for booking in reminder.bookings
+        if (recipient := normalize_booking_recipient(booking.recipient)) is not None
+    }
+    if len(frozen_recipients) == 1:
+        return next(iter(frozen_recipients))
+    if len(frozen_recipients) > 1:
+        return None
+    return normalize_booking_recipient(
+        account_recipients.get(reminder.account_label)
+    )
 
 
 def group_confirmed_bookings(
     bookings: Iterable[ConfirmedBooking],
 ) -> tuple[SlotReminder, ...]:
-    grouped: dict[tuple[date, str, str], list[ConfirmedBooking]] = {}
+    grouped: dict[tuple[date, str, str, str], list[ConfirmedBooking]] = {}
     for booking in bookings:
+        recipient = normalize_booking_recipient(booking.recipient)
+        owner_identity = recipient.casefold() if recipient is not None else ""
         grouped.setdefault(
             (
                 booking.booking_date,
                 booking.start_time,
                 booking.account_label,
+                owner_identity,
             ),
             [],
         ).append(booking)
@@ -131,7 +151,12 @@ def group_confirmed_bookings(
                 )
             ),
         )
-        for (booking_date, start_time, _account_label), group in sorted(grouped.items())
+        for (
+            booking_date,
+            start_time,
+            _account_label,
+            _owner_identity,
+        ), group in sorted(grouped.items())
     )
 
 
@@ -237,6 +262,7 @@ def build_calendar_invitation(
     timezone_name: str,
     generated_at: datetime | None = None,
     uid_namespace: str = "production",
+    unverified: bool = False,
 ) -> str:
     generated = generated_at or datetime.now(timezone.utc)
     if generated.tzinfo is None:
@@ -254,6 +280,11 @@ def build_calendar_invitation(
         "not play; this event is the final one-hour cancellation window. "
         f"Manage bookings: {BOOKING_URL}"
     )
+    if unverified:
+        description += (
+            " Live verification was unavailable; this reminder uses local "
+            "booking records and is unverified."
+        )
     lines = [
         "BEGIN:VCALENDAR",
         "PRODID:-//Badminton Slots//Cancellation Reminder//EN",
@@ -302,6 +333,9 @@ def build_reminder_message(
     timezone_name: str,
     generated_at: datetime | None = None,
     uid_namespace: str = "production",
+    unverified: bool = False,
+    attempt_record: BookingAttemptRecord | None = None,
+    attempt_screenshot: tuple[str, bytes] | None = None,
 ) -> EmailMessage:
     slot_start = slot_start_datetime(reminder, timezone_name)
     _reminder_at, cancellation_deadline = cancellation_window(
@@ -312,13 +346,67 @@ def build_reminder_message(
     subject = (
         f"{REMINDER_SUMMARY} — {slot_start:%a %d %b, %H:%M}"
     )
+    verification_note = (
+        "\n\nLive verification was unavailable. This reminder uses local "
+        "booking records and is unverified."
+        if unverified
+        else ""
+    )
+    verification_note_html = (
+        '<p style="background:#fff2cc;padding:10px 12px">Live verification '
+        "was unavailable. This reminder uses local booking records and is "
+        "unverified.</p>"
+        if unverified
+        else ""
+    )
+    attempt_note = ""
+    attempt_note_html = ""
+    if attempt_record is not None:
+        preferred_order = " → ".join(attempt_record.preferred_times) or "none"
+        attempted_order = " → ".join(attempt_record.attempted_times) or "none"
+        advice_line = (
+            f"\nAdvice: {attempt_record.advice}"
+            if attempt_record.advice
+            else ""
+        )
+        advice_html = (
+            f"<p><strong>Advice:</strong> {html.escape(attempt_record.advice)}</p>"
+            if attempt_record.advice
+            else ""
+        )
+        screenshot_line = (
+            "\nAn availability screenshot from the booking attempt is attached."
+            if attempt_screenshot is not None
+            else ""
+        )
+        screenshot_html = (
+            "<p>An availability screenshot from the booking attempt is attached.</p>"
+            if attempt_screenshot is not None
+            else ""
+        )
+        attempt_note = (
+            "\n\nBooking attempt record:\n"
+            f"Preferred slot order: {preferred_order}\n"
+            f"Attempted slot order: {attempted_order}\n"
+            f"Result: {attempt_record.summary}"
+            f"{advice_line}{screenshot_line}"
+        )
+        attempt_note_html = (
+            '<div style="margin-top:18px;padding:12px 14px;border:1px solid #d8e0e8;'
+            'border-radius:10px;background:#f8fafc">'
+            "<p><strong>Booking attempt record</strong></p>"
+            f"<p><strong>Preferred slot order:</strong> {html.escape(preferred_order)}<br>"
+            f"<strong>Attempted slot order:</strong> {html.escape(attempted_order)}</p>"
+            f"<p><strong>Result:</strong> {html.escape(attempt_record.summary)}</p>"
+            f"{advice_html}{screenshot_html}</div>"
+        )
     plain_body = (
         f"{REMINDER_SUMMARY}\n\n"
         f"Booked slot: {slot_start:%A, %d %B %Y at %H:%M}, {courts}.\n"
         f"Cancel before {cancellation_deadline:%H:%M} if you will not play.\n"
         f"Manage bookings: {BOOKING_URL}\n\n"
         "Accept this invitation to place the one-hour cancellation window in "
-        "your calendar."
+        f"your calendar.{verification_note}{attempt_note}"
     )
     html_body = (
         f'<p style="font-size:20px"><strong>{html.escape(REMINDER_SUMMARY)}</strong></p>'
@@ -329,6 +417,8 @@ def build_reminder_message(
         f'<p><a href="{html.escape(BOOKING_URL)}">Manage badminton bookings</a></p>'
         "<p>Accept this invitation to place the one-hour cancellation window "
         "in your calendar.</p>"
+        + verification_note_html
+        + attempt_note_html
     )
     calendar_body = build_calendar_invitation(
         reminder,
@@ -337,6 +427,7 @@ def build_reminder_message(
         timezone_name,
         generated_at=generated_at,
         uid_namespace=uid_namespace,
+        unverified=unverified,
     )
 
     message = EmailMessage()
@@ -355,6 +446,14 @@ def build_reminder_message(
     calendar_part["Content-Disposition"] = (
         'inline; filename="badminton-cancellation.ics"'
     )
+    if attempt_screenshot is not None:
+        filename, screenshot_bytes = attempt_screenshot
+        message.add_attachment(
+            screenshot_bytes,
+            maintype="image",
+            subtype="png",
+            filename=filename,
+        )
     return message
 
 
@@ -424,13 +523,32 @@ def send_due_cancellation_reminders(
     local_now = now or datetime.now(ZoneInfo(timezone_name))
     if local_now.tzinfo is None:
         raise ValueError("Reminder send time must be timezone-aware")
-    manual_bookings_path = logs_dir.parent / MANUAL_BOOKINGS_FILENAME
-    reminder_groups = group_confirmed_bookings(
-        collect_confirmed_bookings(
-            logs_dir,
-            manual_bookings_path=manual_bookings_path,
-        )
+    from booking_live import (
+        STATE_FILENAME as LIVE_STATE_FILENAME,
+        load_snapshot,
+        reconcile_bookings,
+        run_live_verification,
     )
+    from booking_optouts import load_booking_date_opt_outs
+
+    manual_bookings_path = logs_dir.parent / MANUAL_BOOKINGS_FILENAME
+    recorded_bookings = collect_confirmed_bookings(
+        logs_dir,
+        manual_bookings_path=manual_bookings_path,
+    )
+    live_state_path = logs_dir.parent / LIVE_STATE_FILENAME
+    try:
+        live_snapshot = load_snapshot(live_state_path)
+    except ValueError as exc:
+        logger.warning("Ignoring unreadable live-booking state: %s", exc)
+        live_snapshot = None
+    reconciliation = reconcile_bookings(
+        recorded_bookings,
+        live_snapshot,
+        local_now.date(),
+        load_booking_date_opt_outs(logs_dir.parent / ".booking_date_optouts.json"),
+    )
+    reminder_groups = group_confirmed_bookings(reconciliation.bookings)
     due_groups = tuple(
         reminder
         for reminder in reminder_groups
@@ -439,29 +557,67 @@ def send_due_cancellation_reminders(
     if not due_groups:
         return 0
 
-    missing_accounts = sorted(
-        {
-            reminder.account_label
-            for reminder in due_groups
-            if reminder.account_label not in effective_account_recipients
-        }
-    )
-    if missing_accounts:
-        raise ValueError(
-            "No cancellation-reminder email is configured for: "
-            + ", ".join(missing_accounts)
+    precheck_failed_accounts: set[str] = set()
+    if state_path.resolve() == STATE_FILE.resolve():
+        due_labels = {reminder.account_label for reminder in due_groups}
+        labels_to_verify = tuple(sorted(due_labels))
+        try:
+            live_snapshot = run_live_verification(
+                account_labels=labels_to_verify,
+                state_path=live_state_path,
+                logger=logger,
+                now=local_now,
+            )
+        except Exception as exc:  # noqa: BLE001 - send an explicitly unverified fallback
+            precheck_failed_accounts.update(labels_to_verify)
+            logger.warning(
+                "Pre-reminder live verification was unavailable: %s",
+                type(exc).__name__,
+            )
+        reconciliation = reconcile_bookings(
+            recorded_bookings,
+            live_snapshot,
+            local_now.date(),
+            load_booking_date_opt_outs(
+                logs_dir.parent / ".booking_date_optouts.json"
+            ),
         )
+        reminder_groups = group_confirmed_bookings(reconciliation.bookings)
+        due_groups = tuple(
+            reminder
+            for reminder in reminder_groups
+            if reminder_is_due(reminder, local_now, timezone_name)
+        )
+        if not due_groups:
+            return 0
 
     sent_reminders = load_sent_reminders(state_path)
-    pending = [
-        (reminder, effective_account_recipients[reminder.account_label])
-        for reminder in due_groups
-        if reminder_delivery_key(
+    unverified_accounts = set(reconciliation.unverified_accounts)
+    unverified_accounts.update(precheck_failed_accounts)
+    pending: list[tuple[SlotReminder, str, bool]] = []
+    for reminder in due_groups:
+        recipient = resolve_reminder_recipient(
             reminder,
-            effective_account_recipients[reminder.account_label],
+            effective_account_recipients,
         )
-        not in sent_reminders
-    ]
+        if recipient is None:
+            logger.error(
+                "Skipping cancellation reminder for %s %s %s because its actual "
+                "booking-owner email is unavailable or ambiguous.",
+                reminder.booking_date.isoformat(),
+                reminder.start_time,
+                reminder.account_label,
+            )
+            continue
+        if reminder_delivery_key(reminder, recipient) in sent_reminders:
+            continue
+        pending.append(
+            (
+                reminder,
+                recipient,
+                reminder.account_label in unverified_accounts,
+            )
+        )
     if not pending:
         return 0
 
@@ -469,14 +625,40 @@ def send_due_cancellation_reminders(
     failures: list[str] = []
     with _open_smtp(effective_settings) as server:
         server.login(effective_settings.sender, effective_settings.password)
-        for reminder, recipient in pending:
+        for reminder, recipient, unverified in pending:
             try:
+                try:
+                    attempt_record = load_booking_attempt_record(
+                        reminder.booking_date,
+                        recipient,
+                    )
+                except ValueError as exc:
+                    logger.warning(
+                        "Ignoring unreadable booking-attempt record for %s: %s",
+                        recipient,
+                        exc,
+                    )
+                    attempt_record = None
+                if attempt_record is not None and (
+                    attempt_record.outcome != "confirmed"
+                    or attempt_record.booked_start_time != reminder.start_time
+                    or attempt_record.booked_court_number not in reminder.court_numbers
+                ):
+                    attempt_record = None
+                attempt_screenshot = (
+                    load_record_screenshot(attempt_record)
+                    if attempt_record is not None
+                    else None
+                )
                 message = build_reminder_message(
                     effective_settings,
                     reminder,
                     recipient,
                     timezone_name,
                     generated_at=local_now,
+                    unverified=unverified,
+                    attempt_record=attempt_record,
+                    attempt_screenshot=attempt_screenshot,
                 )
                 server.send_message(message)
             except Exception as exc:  # noqa: BLE001 - isolate recipient delivery
@@ -573,7 +755,10 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--test-recipient")
     parser.add_argument("--test-date")
     parser.add_argument("--test-time")
-    parser.add_argument("--test-account", choices=tuple(ACCOUNT_EMAIL_ENV_NAMES))
+    parser.add_argument(
+        "--test-account",
+        choices=configured_account_labels(os.environ),
+    )
     return parser
 
 

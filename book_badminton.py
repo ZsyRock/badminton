@@ -11,7 +11,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from time import perf_counter
 from typing import Callable, Iterable, Sequence
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
@@ -19,11 +19,28 @@ from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import Locator, Page, TimeoutError as PlaywrightTimeoutError
 from playwright.async_api import async_playwright
 
-from booking_email import ConfirmedBooking, collect_confirmed_bookings
+from booking_accounts import account_slot_by_key, account_slot_by_label, account_slots
+from booking_attempt_records import (
+    BookingAttemptRecord,
+    relative_screenshot_path,
+    save_booking_attempt_record,
+)
+from booking_email import (
+    ConfirmedBooking,
+    collect_confirmed_bookings,
+    normalize_booking_recipient,
+)
+from booking_optouts import (
+    BookingDateOptOut,
+    account_has_booking_date_opt_out,
+    load_booking_date_opt_outs,
+)
 
 DEFAULT_BOOKING_URL = "https://soton.gladstonego.cloud/account"
 DEFAULT_LOGIN_PATH = "/auth/login"
 DEFAULT_TIMEZONE = "Europe/London"
+BADMINTON_ACTIVITY_ID = "HIFCASBADM1"
+DIRECT_CALENDAR_TIMEOUT_MS = 15_000
 PROJECT_DIR = Path(__file__).resolve().parent
 ENV_FILE = PROJECT_DIR / ".env"
 LOGS_DIR = PROJECT_DIR / "logs"
@@ -50,26 +67,35 @@ MIDNIGHT_PREWARM_WINDOW_SECONDS = 120
 MAX_ACCOUNT_SESSION_ATTEMPTS = 3
 ACCOUNT_RETRY_DELAY_SECONDS = 2
 COORDINATION_WAIT_TIMEOUT_SECONDS = 5
+ACCOUNT_PRIORITY_WAIT_TIMEOUT_SECONDS = 30
 ACCOUNT_A_KEY = "account_a"
 ACCOUNT_B_KEY = "account_b"
 ACCOUNT_C_KEY = "account_c"
 ACCOUNT_A_LABEL = "账号A"
 ACCOUNT_B_LABEL = "账号B"
 ACCOUNT_C_LABEL = "账号C"
-ACCOUNT_KEYS_BY_LABEL = {
-    ACCOUNT_A_LABEL: ACCOUNT_A_KEY,
-    ACCOUNT_B_LABEL: ACCOUNT_B_KEY,
-    ACCOUNT_C_LABEL: ACCOUNT_C_KEY,
-}
-TARGET_BOOKING_TIMES = ("15:00", "16:00", "17:00", "18:00", "19:00")
+TARGET_BOOKING_TIMES = (
+    "15:00",
+    "16:00",
+    "17:00",
+    "18:00",
+    "19:00",
+    "20:00",
+    "21:00",
+)
+ALL_BOOKING_WEEKDAYS = tuple(range(7))
+WEEKDAY_ENV_SUFFIXES = ("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN")
 ACCOUNT_PRIMARY_TIMES = {
     ACCOUNT_A_KEY: "18:00",
     ACCOUNT_B_KEY: "18:00",
     ACCOUNT_C_KEY: "17:00",
 }
 FALLBACK_TIMES = ("19:00", "16:00", "15:00")
+EXTENDED_FALLBACK_TIMES = ("16:00", "20:00", "15:00", "21:00")
 ACCOUNT_ATTEMPT_TIMES = {
-    account_key: (primary_time, *FALLBACK_TIMES)
+    account_key: tuple(
+        dict.fromkeys((primary_time, *FALLBACK_TIMES, *EXTENDED_FALLBACK_TIMES))
+    )
     for account_key, primary_time in ACCOUNT_PRIMARY_TIMES.items()
 }
 SUCCESSFUL_BOOKING_OUTCOMES = {"confirmed", "dry-run"}
@@ -100,6 +126,9 @@ class BookingAccountConfig:
     search_window_times: tuple[str, ...]
     court_priority: tuple[int, ...]
     primary_time: str | None = None
+    booking_weekdays: tuple[int, ...] = ALL_BOOKING_WEEKDAYS
+    time_priority: tuple[str, ...] = ()
+    weekday_time_priorities: tuple[tuple[str, ...], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -138,7 +167,11 @@ class BookingCoordinator:
 @dataclass
 class AccountRunProgress:
     completed_times: set[str] = field(default_factory=set)
+    attempted_times: list[str] = field(default_factory=list)
     pending_basket_slot: SlotPreference | None = None
+    first_preference_screenshot: Path | None = None
+    final_result: BookingAttemptResult | None = None
+    terminal_detail: str = "No enabled preferred slot was available for this date."
 
 
 class AccountLoggerAdapter(logging.LoggerAdapter):
@@ -192,6 +225,33 @@ def parse_csv_ints(value: str | None, default: Sequence[int]) -> tuple[int, ...]
     if not value:
         return tuple(default)
     return tuple(int(part.strip()) for part in value.split(",") if part.strip())
+
+
+def parse_optional_csv_strings(
+    value: str | None,
+    default: Sequence[str],
+) -> tuple[str, ...]:
+    """Preserve an explicitly empty selection while defaulting a missing setting."""
+
+    if value is None:
+        return tuple(default)
+    return tuple(part.strip() for part in value.split(",") if part.strip())
+
+
+def parse_booking_weekdays(
+    value: str | None,
+    default: Sequence[int] = ALL_BOOKING_WEEKDAYS,
+) -> tuple[int, ...]:
+    if value is None:
+        return tuple(default)
+    parsed = tuple(
+        int(part.strip())
+        for part in value.split(",")
+        if part.strip()
+    )
+    if len(set(parsed)) != len(parsed) or any(day not in ALL_BOOKING_WEEKDAYS for day in parsed):
+        raise ValueError("Booking weekdays must be unique values from 0 (Monday) to 6 (Sunday)")
+    return parsed
 
 
 def parse_optional_int(value: str | None, default: int = 0) -> int:
@@ -519,10 +579,10 @@ def booking_attempt_succeeded(result: BookingAttemptResult | None) -> bool:
 
 
 def get_account_attempt_times(account_key: str) -> tuple[str, ...]:
-    try:
-        return ACCOUNT_ATTEMPT_TIMES[account_key]
-    except KeyError as exc:
-        raise ValueError(f"Unsupported account key: {account_key}") from exc
+    primary_time = get_account_primary_time(account_key)
+    return tuple(
+        dict.fromkeys((primary_time, *FALLBACK_TIMES, *EXTENDED_FALLBACK_TIMES))
+    )
 
 
 def get_account_primary_time(
@@ -534,10 +594,12 @@ def get_account_primary_time(
         account_key = account.key
     else:
         account_key = account
-    try:
+    if account_key in ACCOUNT_PRIMARY_TIMES:
         return ACCOUNT_PRIMARY_TIMES[account_key]
-    except KeyError as exc:
-        raise ValueError(f"Unsupported account key: {account_key}") from exc
+    slot = account_slot_by_key(account_key, os.environ)
+    if slot is None:
+        raise ValueError(f"Unsupported account key: {account_key}")
+    return slot.default_primary_time
 
 
 def get_required_search_window_times(account_key: str) -> tuple[str, ...]:
@@ -551,6 +613,32 @@ def build_search_window_times(
 ) -> tuple[str, ...]:
     merged_times = list(configured_times) + list(get_required_search_window_times(account_key))
     return tuple(sort_clock_times(merged_times))
+
+
+def build_default_time_priority(
+    primary_time: str,
+    fallback_times: Sequence[str],
+) -> tuple[str, ...]:
+    """Translate the established primary/fallback behavior into an editable order."""
+
+    return tuple(dict.fromkeys((primary_time, *fallback_times)))
+
+
+def load_weekday_time_priorities(
+    environment_base: str,
+    booking_weekdays: Sequence[int],
+    default_priority: Sequence[str],
+) -> tuple[tuple[str, ...], ...]:
+    priorities: list[tuple[str, ...]] = []
+    for weekday, suffix in enumerate(WEEKDAY_ENV_SUFFIXES):
+        raw_value = os.getenv(f"{environment_base}_{suffix}")
+        if raw_value is None:
+            # Keep an editable priority even for an inactive weekday. Runtime
+            # scheduling is gated independently by booking_weekdays.
+            priorities.append(tuple(default_priority))
+        else:
+            priorities.append(parse_optional_csv_strings(raw_value, ()))
+    return tuple(priorities)
 
 
 def booking_confirmation_detected(current_url: str, body_text: str) -> bool:
@@ -629,6 +717,9 @@ def build_account_config(
     search_window_times: Sequence[str],
     court_priority: Sequence[int],
     primary_time: str | None = None,
+    booking_weekdays: Sequence[int] = ALL_BOOKING_WEEKDAYS,
+    time_priority: Sequence[str] = (),
+    weekday_time_priorities: Sequence[Sequence[str]] = (),
 ) -> BookingAccountConfig:
     normalized_username = username.strip()
     normalized_password = password.strip()
@@ -642,6 +733,44 @@ def build_account_config(
             f"{label} primary booking time must be one of "
             f"{', '.join(TARGET_BOOKING_TIMES)}"
         )
+    normalized_weekdays = tuple(booking_weekdays)
+    if len(set(normalized_weekdays)) != len(normalized_weekdays) or any(
+        day not in ALL_BOOKING_WEEKDAYS for day in normalized_weekdays
+    ):
+        raise ValueError(f"{label} booking weekdays are invalid")
+    normalized_time_priority = tuple(time_priority)
+    if len(set(normalized_time_priority)) != len(normalized_time_priority):
+        raise ValueError(f"{label} booking time priority must not contain duplicates")
+    invalid_times = [
+        value for value in normalized_time_priority if value not in TARGET_BOOKING_TIMES
+    ]
+    if invalid_times:
+        raise ValueError(
+            f"{label} booking time priority contains unsupported values: "
+            + ", ".join(invalid_times)
+        )
+    if weekday_time_priorities:
+        normalized_weekday_priorities = tuple(
+            tuple(priority) for priority in weekday_time_priorities
+        )
+        if len(normalized_weekday_priorities) != len(ALL_BOOKING_WEEKDAYS):
+            raise ValueError(f"{label} weekday priorities must contain seven rows")
+    else:
+        normalized_weekday_priorities = tuple(
+            normalized_time_priority if weekday in normalized_weekdays else ()
+            for weekday in ALL_BOOKING_WEEKDAYS
+        )
+    for priority in normalized_weekday_priorities:
+        if len(set(priority)) != len(priority):
+            raise ValueError(f"{label} weekday time priority contains duplicates")
+        invalid_weekday_times = [
+            value for value in priority if value not in TARGET_BOOKING_TIMES
+        ]
+        if invalid_weekday_times:
+            raise ValueError(
+                f"{label} weekday time priority contains unsupported values: "
+                + ", ".join(invalid_weekday_times)
+            )
 
     return BookingAccountConfig(
         key=key,
@@ -651,6 +780,9 @@ def build_account_config(
         search_window_times=build_search_window_times(key, search_window_times),
         court_priority=tuple(court_priority),
         primary_time=normalized_primary_time,
+        booking_weekdays=normalized_weekdays,
+        time_priority=normalized_time_priority,
+        weekday_time_priorities=normalized_weekday_priorities,
     )
 
 
@@ -681,94 +813,45 @@ def load_config() -> AppConfig:
             )
         if len(set(fallback_times)) != len(fallback_times):
             raise ValueError("BOOKING_FALLBACK_TIMES must not contain duplicates")
-    primary_search_window_times = parse_csv_strings(
-        os.getenv("PREFERRED_TIMES"),
-        default=ACCOUNT_ATTEMPT_TIMES[ACCOUNT_A_KEY],
-    )
-    primary_court_priority = parse_csv_ints(
-        os.getenv("PREFERRED_COURTS"),
-        default=(1, 2, 3, 4),
-    )
-    primary_username = os.getenv("GYM_USERNAME", "")
-    primary_password = os.getenv("GYM_PASSWORD", "")
-    primary_enabled = parse_bool(
-        os.getenv("PRIMARY_BOOKING_ENABLED"),
-        default=True,
-    )
     accounts: list[BookingAccountConfig] = []
-    if primary_enabled:
-        accounts.append(
-            build_account_config(
-                key=ACCOUNT_A_KEY,
-                label=ACCOUNT_A_LABEL,
-                username=primary_username,
-                password=primary_password,
-                search_window_times=primary_search_window_times,
-                court_priority=primary_court_priority,
-                primary_time=os.getenv("PRIMARY_BOOKING_TIME", "").strip() or None,
-            )
+    for slot in account_slots(os.environ):
+        username = os.getenv(slot.username_name, "")
+        password = os.getenv(slot.password_name, "")
+        enabled_default = (
+            True if slot.position == 0 else bool(username.strip() or password.strip())
         )
-
-    secondary_username = os.getenv("SECONDARY_GYM_USERNAME", "")
-    secondary_password = os.getenv("SECONDARY_GYM_PASSWORD", "")
-    secondary_enabled_default = bool(
-        secondary_username.strip() or secondary_password.strip()
-    )
-    secondary_enabled = parse_bool(
-        os.getenv("SECONDARY_BOOKING_ENABLED"),
-        default=secondary_enabled_default,
-    )
-    if secondary_enabled:
-        secondary_search_window_times = parse_csv_strings(
-            os.getenv("SECONDARY_PREFERRED_TIMES"),
-            default=ACCOUNT_ATTEMPT_TIMES[ACCOUNT_B_KEY],
+        if not parse_bool(os.getenv(slot.enabled_name), default=enabled_default):
+            continue
+        primary_time = (
+            os.getenv(slot.primary_time_name, "").strip()
+            or slot.default_primary_time
         )
-        secondary_court_priority = parse_csv_ints(
-            os.getenv("SECONDARY_PREFERRED_COURTS"),
-            default=(2, 1, 3, 4),
+        weekdays = parse_booking_weekdays(os.getenv(slot.weekdays_name))
+        priority = parse_optional_csv_strings(
+            os.getenv(slot.time_priority_name),
+            build_default_time_priority(primary_time, fallback_times),
         )
         accounts.append(
             build_account_config(
-                key=ACCOUNT_B_KEY,
-                label=ACCOUNT_B_LABEL,
-                username=secondary_username,
-                password=secondary_password,
-                search_window_times=secondary_search_window_times,
-                court_priority=secondary_court_priority,
-                primary_time=(
-                    os.getenv("SECONDARY_PRIMARY_BOOKING_TIME", "").strip() or None
+                key=slot.key,
+                label=slot.account_label,
+                username=username,
+                password=password,
+                search_window_times=parse_csv_strings(
+                    os.getenv(slot.search_times_name),
+                    default=get_account_attempt_times(slot.key),
                 ),
-            )
-        )
-
-    tertiary_username = os.getenv("TERTIARY_GYM_USERNAME", "")
-    tertiary_password = os.getenv("TERTIARY_GYM_PASSWORD", "")
-    tertiary_enabled_default = bool(
-        tertiary_username.strip() or tertiary_password.strip()
-    )
-    tertiary_enabled = parse_bool(
-        os.getenv("TERTIARY_BOOKING_ENABLED"),
-        default=tertiary_enabled_default,
-    )
-    if tertiary_enabled:
-        tertiary_search_window_times = parse_csv_strings(
-            os.getenv("TERTIARY_PREFERRED_TIMES"),
-            default=ACCOUNT_ATTEMPT_TIMES[ACCOUNT_C_KEY],
-        )
-        tertiary_court_priority = parse_csv_ints(
-            os.getenv("TERTIARY_PREFERRED_COURTS"),
-            default=(1, 2, 3, 4),
-        )
-        accounts.append(
-            build_account_config(
-                key=ACCOUNT_C_KEY,
-                label=ACCOUNT_C_LABEL,
-                username=tertiary_username,
-                password=tertiary_password,
-                search_window_times=tertiary_search_window_times,
-                court_priority=tertiary_court_priority,
-                primary_time=(
-                    os.getenv("TERTIARY_PRIMARY_BOOKING_TIME", "").strip() or None
+                court_priority=parse_csv_ints(
+                    os.getenv(slot.court_order_name),
+                    default=slot.default_court_order,
+                ),
+                primary_time=primary_time,
+                booking_weekdays=weekdays,
+                time_priority=priority,
+                weekday_time_priorities=load_weekday_time_priorities(
+                    slot.time_priority_name,
+                    weekdays,
+                    priority,
                 ),
             )
         )
@@ -1297,7 +1380,8 @@ async def wait_for_available_spaces_content(
     config: AppConfig,
     logger: logging.Logger,
     timeout_ms: int = 30_000,
-) -> None:
+    priority_preferences: Sequence[SlotPreference] = (),
+) -> bool:
     logger.info("Waiting for available spaces content to finish loading.")
     deadline = asyncio.get_running_loop().time() + (timeout_ms / 1000)
 
@@ -1315,15 +1399,27 @@ async def wait_for_available_spaces_content(
     while asyncio.get_running_loop().time() < deadline:
         await check_for_access_blockers(page, config, logger)
 
+        for slot in priority_preferences:
+            early_button = page.get_by_role(
+                "button",
+                name=build_slot_button_pattern(slot),
+            ).first
+            if await early_button.count() and await early_button.is_visible():
+                logger.info(
+                    "Detected highest-priority booking button as soon as it rendered: %s",
+                    slot.label,
+                )
+                return True
+
         body_text = ""
         try:
-            body_text = await page.locator("body").inner_text(timeout=2_000)
+            body_text = await page.locator("body").inner_text(timeout=500)
         except PlaywrightError:
             pass
 
         if any(pattern.search(body_text) for pattern in content_patterns):
             logger.info("Detected available spaces content in page text.")
-            return
+            return True
 
         spinner_visible = False
         for locator in spinner_locators:
@@ -1337,13 +1433,14 @@ async def wait_for_available_spaces_content(
             )
             if await slot_card_candidates.count():
                 logger.info("Detected slot card candidates after spinner disappeared.")
-                return
+                return True
 
-        await page.wait_for_timeout(500)
+        await page.wait_for_timeout(100)
 
     logger.warning(
         "Timed out waiting for available spaces content. Proceeding with diagnostics on current page state."
     )
+    return False
 
 
 async def find_slot_card(page: Page, slot: SlotPreference) -> Locator | None:
@@ -1394,6 +1491,149 @@ async def search_badminton(
 
     await prepare_badminton_search_form(page, target_date, config, account, logger)
     await submit_badminton_search(page, config, logger)
+
+
+def build_direct_calendar_url(
+    booking_url: str,
+    target_date: date,
+    timezone_name: str,
+    preferred_times: Sequence[str],
+) -> str:
+    """Build the authenticated badminton calendar URL for a validated target date."""
+
+    parsed = urlsplit(booking_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError("BOOKING_URL must be an absolute HTTP(S) URL")
+    earliest_time = min(
+        preferred_times or TARGET_BOOKING_TIMES,
+        key=lambda value: datetime.strptime(value, "%H:%M"),
+    )
+    hour, minute = (int(part) for part in earliest_time.split(":"))
+    local_start = datetime(
+        target_date.year,
+        target_date.month,
+        target_date.day,
+        hour,
+        minute,
+        tzinfo=ZoneInfo(timezone_name),
+    )
+    utc_stamp = local_start.astimezone(timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%S.000Z"
+    )
+    query = urlencode({"activityDate": utc_stamp})
+    return (
+        f"{parsed.scheme}://{parsed.netloc}/book/calendar/"
+        f"{BADMINTON_ACTIVITY_ID}?{query}"
+    )
+
+
+def first_phase_preferences(account: BookingAccountConfig) -> list[SlotPreference]:
+    priority = account.time_priority or (get_account_primary_time(account),)
+    return build_account_slot_priority(account, (priority[0],))
+
+
+async def open_direct_available_spaces(
+    page: Page,
+    target_date: date,
+    config: AppConfig,
+    account: BookingAccountConfig,
+    logger: logging.Logger,
+    *,
+    refresh: bool = False,
+    content_timeout_ms: int = 30_000,
+    require_content: bool = True,
+) -> None:
+    """Open or refresh the exact badminton calendar without the search-results hop."""
+
+    direct_started_at = perf_counter()
+    direct_url = build_direct_calendar_url(
+        config.booking_url,
+        target_date,
+        config.timezone_name,
+        account.time_priority or account.search_window_times,
+    )
+    if refresh and "/book/calendar/" in urlsplit(page.url).path:
+        logger.info(
+            "Refreshing the preloaded direct Court page at release time: %s",
+            direct_url,
+        )
+        await page.reload(
+            wait_until="domcontentloaded",
+            timeout=DIRECT_CALENDAR_TIMEOUT_MS,
+        )
+    else:
+        logger.info("Opening direct Court page: %s", direct_url)
+        await page.goto(
+            direct_url,
+            wait_until="domcontentloaded",
+            timeout=DIRECT_CALENDAR_TIMEOUT_MS,
+        )
+    await check_for_access_blockers(page, config, logger)
+    validate_calendar_target_date(
+        page.url,
+        target_date,
+        config.timezone_name,
+    )
+    content_ready = await wait_for_available_spaces_content(
+        page,
+        config,
+        logger,
+        timeout_ms=content_timeout_ms,
+        priority_preferences=first_phase_preferences(account),
+    )
+    if require_content and not content_ready:
+        raise RuntimeError("The direct Court page did not render availability content")
+    validate_calendar_target_date(
+        page.url,
+        target_date,
+        config.timezone_name,
+    )
+    logger.info(
+        "Direct Court page is ready and validated for %s in %.3fs.",
+        format_date_for_site(target_date),
+        perf_counter() - direct_started_at,
+    )
+
+
+async def try_open_direct_available_spaces(
+    page: Page,
+    target_date: date,
+    config: AppConfig,
+    account: BookingAccountConfig,
+    logger: logging.Logger,
+    *,
+    refresh: bool = False,
+    content_timeout_ms: int = 30_000,
+    require_content: bool = True,
+) -> bool:
+    """Use the fast calendar route, returning False so callers can use the stable route."""
+
+    try:
+        await open_direct_available_spaces(
+            page,
+            target_date,
+            config,
+            account,
+            logger,
+            refresh=refresh,
+            content_timeout_ms=content_timeout_ms,
+            require_content=require_content,
+        )
+        return True
+    except AccessBlockerError:
+        raise
+    except (
+        AttributeError,
+        PlaywrightError,
+        TargetDateValidationError,
+        RuntimeError,
+        ValueError,
+    ) as exc:
+        logger.warning(
+            "Direct Court-page fast path was unavailable (%s); falling back to the established search flow.",
+            exc,
+        )
+        return False
 
 
 async def prepare_badminton_search_form(
@@ -1448,7 +1688,12 @@ async def open_available_spaces(
     await see_spaces.click()
     await page.wait_for_load_state("networkidle")
     await check_for_access_blockers(page, config, logger)
-    await wait_for_available_spaces_content(page, config, logger)
+    await wait_for_available_spaces_content(
+        page,
+        config,
+        logger,
+        priority_preferences=first_phase_preferences(account),
+    )
     validate_calendar_target_date(
         page.url,
         target_date,
@@ -2545,8 +2790,9 @@ def publish_phase_selection(
 def release_remaining_account_phases(
     coordinator: BookingCoordinator,
     account_key: str,
+    attempt_times: Sequence[str] | None = None,
 ) -> None:
-    for start_time in get_account_attempt_times(account_key):
+    for start_time in attempt_times or get_account_attempt_times(account_key):
         publish_phase_selection(coordinator, account_key, start_time, None)
 
 
@@ -2577,6 +2823,50 @@ async def wait_for_phase_selection(
     return coordinator.phase_selections.get(
         _phase_selection_key(account_key, start_time)
     )
+
+
+async def wait_for_higher_priority_accounts(
+    config: AppConfig,
+    coordinator: BookingCoordinator,
+    account: BookingAccountConfig,
+    start_time: str,
+    logger: logging.Logger,
+) -> None:
+    """Give A, then B, then C first choice when enabled time preferences overlap."""
+
+    account_index = next(
+        index for index, candidate in enumerate(config.accounts) if candidate.key == account.key
+    )
+    for higher_account in config.accounts[:account_index]:
+        if start_time not in higher_account.time_priority:
+            continue
+        ready_event = get_phase_selection_event(
+            coordinator,
+            higher_account.key,
+            start_time,
+        )
+        if ready_event.is_set():
+            continue
+        logger.info(
+            "Waiting for %s to select or exhaust %s before %s tries the same hour.",
+            higher_account.label,
+            start_time,
+            account.label,
+        )
+        try:
+            await asyncio.wait_for(
+                ready_event.wait(),
+                timeout=ACCOUNT_PRIORITY_WAIT_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "%s did not resolve %s within %ss; %s will continue, while "
+                "exact-slot claims still prevent duplicate Court selection.",
+                higher_account.label,
+                start_time,
+                ACCOUNT_PRIORITY_WAIT_TIMEOUT_SECONDS,
+                account.label,
+            )
 
 
 def claim_slot_for_account(
@@ -2643,10 +2933,12 @@ def _fallback_time_score(
     available_pairs = [
         (first, second, priority)
         for (first, second), priority in {
-            (17, 18): 4,
-            (18, 19): 3,
-            (16, 17): 2,
-            (15, 16): 1,
+            (17, 18): 6,
+            (18, 19): 5,
+            (16, 17): 4,
+            (19, 20): 3,
+            (15, 16): 2,
+            (20, 21): 1,
         }.items()
         if first in hours and second in hours
     ]
@@ -2702,7 +2994,11 @@ def reserve_next_fallback_time(
     """Atomically reserve the best remaining fallback hour for one account."""
 
     for start_time, owners in coordinator.fallback_time_owners.items():
-        if account_key in owners and start_time not in completed_times:
+        if (
+            start_time in fallback_times
+            and account_key in owners
+            and start_time not in completed_times
+        ):
             return start_time
 
     occupied_time_counts = get_coordinated_time_counts(coordinator)
@@ -2883,41 +3179,100 @@ async def run_account_booking_session(
                     pending_slot.label,
                 )
 
-        await open_booking_search(page, config, logger)
-
+        availability_ready = False
         local_now = get_local_now(config.timezone_name)
         if coordinator.release_at is not None and local_now < coordinator.release_at:
             logger.info(
-                "Prewarming the booking search form for %s before midnight.",
+                "Prewarming the direct Court page for %s before midnight.",
                 format_date_for_site(target_date),
             )
-            await prepare_badminton_search_form(
+            direct_preloaded = await try_open_direct_available_spaces(
                 page,
                 target_date,
                 config,
                 account,
                 logger,
+                content_timeout_ms=10_000,
+                require_content=False,
             )
+            if not direct_preloaded:
+                await open_booking_search(page, config, logger)
+                logger.info(
+                    "Direct preloading was unavailable; prewarming the established search form instead."
+                )
+                await prepare_badminton_search_form(
+                    page,
+                    target_date,
+                    config,
+                    account,
+                    logger,
+                )
             wait_seconds = max(
                 (coordinator.release_at - get_local_now(config.timezone_name)).total_seconds(),
                 0.0,
             )
             if wait_seconds > 0:
                 logger.info(
-                    "Midnight prewarm mode is waiting %.3fs before submitting the search.",
+                    "Midnight prewarm mode is waiting %.3fs before the release-time refresh or search.",
                     wait_seconds,
                 )
                 await page.wait_for_timeout(int(wait_seconds * 1000))
-            await submit_badminton_search(page, config, logger)
+            if direct_preloaded:
+                availability_ready = await try_open_direct_available_spaces(
+                    page,
+                    target_date,
+                    config,
+                    account,
+                    logger,
+                    refresh=True,
+                )
+            if not availability_ready:
+                if direct_preloaded:
+                    await open_booking_search(page, config, logger)
+                    await search_badminton(
+                        page,
+                        target_date,
+                        config,
+                        account,
+                        logger,
+                    )
+                else:
+                    await submit_badminton_search(page, config, logger)
+                await open_available_spaces(
+                    page,
+                    target_date,
+                    config,
+                    account,
+                    logger,
+                )
+                availability_ready = True
         else:
-            await search_badminton(page, target_date, config, account, logger)
+            availability_ready = await try_open_direct_available_spaces(
+                page,
+                target_date,
+                config,
+                account,
+                logger,
+            )
+            if not availability_ready:
+                await open_booking_search(page, config, logger)
+                await search_badminton(page, target_date, config, account, logger)
+                await open_available_spaces(
+                    page,
+                    target_date,
+                    config,
+                    account,
+                    logger,
+                )
+                availability_ready = True
 
         logger.info(
-            "Timing | session %s login page open -> search submitted: %.3fs",
+            "Timing | session %s login page open -> availability route ready: %.3fs",
             attempt_number,
             perf_counter() - booking_flow_started_at,
         )
-        await open_available_spaces(page, target_date, config, account, logger)
+        if not availability_ready:
+            raise RuntimeError("No validated availability route was opened")
         logger.info(
             "Timing | session %s login page open -> available spaces page opened: %.3fs",
             attempt_number,
@@ -2926,30 +3281,86 @@ async def run_account_booking_session(
 
         last_result: BookingAttemptResult | None = None
         primary_time = get_account_primary_time(account)
+        explicit_time_priority = account.time_priority
+        extended_fallback_announced = False
         while True:
-            is_primary_phase = primary_time not in progress.completed_times
-            if is_primary_phase:
-                start_time = primary_time
-            else:
-                await wait_for_primary_phase_decisions(config, coordinator, logger)
-                start_time = reserve_next_fallback_time(
-                    coordinator,
-                    account.key,
-                    progress.completed_times,
-                    config.fallback_times,
+            if explicit_time_priority:
+                start_time = next(
+                    (
+                        value
+                        for value in explicit_time_priority
+                        if value not in progress.completed_times
+                    ),
+                    None,
                 )
                 if start_time is None:
-                    logger.info("No untried coordinated fallback time remains.")
+                    logger.info("No untried enabled account-specific time remains.")
                     break
+                is_primary_phase = start_time == explicit_time_priority[0]
                 logger.info(
-                    "Coordinator assigned %s as the next fallback based on the "
-                    "currently selected hours.",
+                    "Using %s from the account-specific slot priority.",
                     start_time,
                 )
+            else:
+                is_primary_phase = primary_time not in progress.completed_times
+                if is_primary_phase:
+                    start_time = primary_time
+                else:
+                    await wait_for_primary_phase_decisions(config, coordinator, logger)
+                    start_time = reserve_next_fallback_time(
+                        coordinator,
+                        account.key,
+                        progress.completed_times,
+                        config.fallback_times,
+                    )
+                    if start_time is None:
+                        if not extended_fallback_announced:
+                            logger.info(
+                                "Configured fallback hours are exhausted; extending "
+                                "from the 18:00 anchor in this order: %s.",
+                                " -> ".join(EXTENDED_FALLBACK_TIMES),
+                            )
+                            extended_fallback_announced = True
+                        start_time = reserve_next_fallback_time(
+                            coordinator,
+                            account.key,
+                            progress.completed_times,
+                            EXTENDED_FALLBACK_TIMES,
+                        )
+                        if start_time is None:
+                            logger.info(
+                                "No untried configured or extended fallback time remains."
+                            )
+                            break
+                        logger.info(
+                            "Coordinator assigned %s from the extended 18:00-anchor "
+                            "fallback based on the currently selected hours.",
+                            start_time,
+                        )
+                    else:
+                        logger.info(
+                            "Coordinator assigned %s as the next fallback based on the "
+                            "currently selected hours.",
+                            start_time,
+                        )
 
             coordinator.active_phase_times[account.key] = start_time
+            if explicit_time_priority and start_time not in explicit_time_priority:
+                raise AssertionError(
+                    f"Refusing to attempt disabled time {start_time} for {account.label}"
+                )
+            if start_time not in progress.attempted_times:
+                progress.attempted_times.append(start_time)
 
-            if (
+            if explicit_time_priority:
+                await wait_for_higher_priority_accounts(
+                    config,
+                    coordinator,
+                    account,
+                    start_time,
+                    logger,
+                )
+            elif (
                 is_primary_phase
                 and account.key == ACCOUNT_B_KEY
                 and (
@@ -3020,7 +3431,21 @@ async def run_account_booking_session(
                             "slot claim."
                         )
                 last_result = phase_result
-            if is_primary_phase and not booking_attempt_succeeded(phase_result):
+            if (
+                explicit_time_priority
+                and is_primary_phase
+                and not booking_attempt_succeeded(phase_result)
+            ):
+                if progress.first_preference_screenshot is None:
+                    progress.first_preference_screenshot = await save_named_screenshot(
+                        page,
+                        (
+                            f"first-preference-unavailable-{target_date.isoformat()}-"
+                            f"{account.key}-{start_time}"
+                        ),
+                        config.timezone_name,
+                        logger,
+                    )
                 key = _phase_selection_key(account.key, start_time)
                 coordinator.phase_selections[key] = None
                 get_phase_selection_event(
@@ -3037,7 +3462,7 @@ async def run_account_booking_session(
                 )
             if booking_attempt_succeeded(phase_result):
                 break
-            if not is_primary_phase:
+            if not explicit_time_priority and not is_primary_phase:
                 if release_fallback_time_for_account(
                     coordinator,
                     account.key,
@@ -3104,11 +3529,18 @@ async def run_account_booking(
         config.timezone_name,
     )
     logger.info("Target booking date is %s", format_date_for_site(coordinator.target_date))
+    booking_owner_email = normalize_booking_recipient(account.username)
+    if booking_owner_email is not None:
+        logger.info("Booking owner email is %s", booking_owner_email)
+    else:
+        logger.warning(
+            "The account username is not an email address; a cancellation-reminder "
+            "recipient cannot be frozen for this booking."
+        )
     logger.info(
-        "Primary booking time is %s; coordinated fallback pool is %s; court "
-        "order is %s.",
-        get_account_primary_time(account),
-        " -> ".join(config.fallback_times) or "none",
+        "Booking time priority is %s; active target weekdays are %s; court order is %s.",
+        " -> ".join(account.time_priority) or "none",
+        ", ".join(str(day + 1) for day in account.booking_weekdays) or "none",
         " -> ".join(str(court) for court in account.court_priority),
     )
     if coordinator.release_at is not None:
@@ -3194,17 +3626,48 @@ async def run_account_booking(
                 continue
 
             if booking_result is None:
+                progress.terminal_detail = (
+                    "No enabled preferred slot was available for this date."
+                )
                 logger.info("No preferred slots were available to book.")
             elif booking_result.outcome == "dry-run":
+                progress.final_result = booking_result
+                progress.terminal_detail = "Dry-run only; no booking was submitted."
                 logger.info("Success: would book %s", booking_result.slot.label)
             elif booking_result.outcome == "confirmed":
+                progress.final_result = booking_result
+                if (
+                    account.time_priority
+                    and booking_result.slot.start_time == account.time_priority[0]
+                ):
+                    progress.terminal_detail = (
+                        "The first preferred slot was booked immediately: "
+                        f"{booking_result.slot.start_time} at Court "
+                        f"{booking_result.slot.court_number}."
+                    )
+                else:
+                    progress.terminal_detail = (
+                        "The first preferred slot was unavailable, so another enabled "
+                        f"preferred slot was booked: {booking_result.slot.start_time} "
+                        f"at Court {booking_result.slot.court_number}."
+                    )
                 logger.info("Success: confirmed booking for %s", booking_result.slot.label)
             elif booking_result.outcome == "unconfirmed":
+                progress.final_result = booking_result
+                progress.terminal_detail = (
+                    "An enabled preferred slot was submitted, but the booking site did "
+                    "not provide explicit confirmation."
+                )
                 logger.warning(
                     "Tried all preferred slots in order, but none reached the booking confirmation page. Last unconfirmed attempt: %s",
                     booking_result.slot.label,
                 )
             else:
+                progress.final_result = booking_result
+                progress.terminal_detail = (
+                    "An enabled preferred slot was submitted, but its final state was "
+                    "unclear."
+                )
                 logger.warning(
                     "Booking was submitted for %s, but no explicit confirmation signal was detected. Verify it in the site.",
                     booking_result.slot.label,
@@ -3214,9 +3677,71 @@ async def run_account_booking(
         logger.error("Booking run failed: no browser session attempt was executed.")
         return 1
     finally:
+        recipient = normalize_booking_recipient(account.username)
+        if recipient is not None and account.time_priority:
+            first_preference_missed = bool(
+                account.time_priority
+                and account.time_priority[0] in progress.completed_times
+                and (
+                    progress.final_result is None
+                    or progress.final_result.slot.start_time != account.time_priority[0]
+                    or progress.final_result.outcome != "confirmed"
+                )
+            )
+            advice = (
+                "The first preferred slot may already have been taken before this "
+                "booking run. Consider adjusting this weekday's slot priority if this "
+                "pattern continues."
+                if first_preference_missed
+                else ""
+            )
+            final_result = progress.final_result
+            try:
+                record_path = save_booking_attempt_record(
+                    BookingAttemptRecord(
+                        booking_date=coordinator.target_date,
+                        account_label=account.label,
+                        recipient=recipient,
+                        preferred_times=tuple(account.time_priority),
+                        attempted_times=tuple(progress.attempted_times),
+                        outcome=(
+                            final_result.outcome
+                            if final_result is not None
+                            else "not-booked"
+                        ),
+                        booked_start_time=(
+                            final_result.slot.start_time
+                            if final_result is not None
+                            and final_result.outcome == "confirmed"
+                            else None
+                        ),
+                        booked_court_number=(
+                            final_result.slot.court_number
+                            if final_result is not None
+                            and final_result.outcome == "confirmed"
+                            else None
+                        ),
+                        summary=progress.terminal_detail,
+                        advice=advice,
+                        screenshot_path=relative_screenshot_path(
+                            progress.first_preference_screenshot
+                        ),
+                        recorded_at=datetime.now(ZoneInfo(config.timezone_name)),
+                    )
+                )
+                logger.info("Saved booking-attempt record to %s", record_path)
+            except Exception as exc:  # noqa: BLE001 - recording must not change booking outcome
+                logger.warning(
+                    "Could not save the booking-attempt record: %s",
+                    type(exc).__name__,
+                )
         coordinator.active_phase_times.pop(account.key, None)
         release_all_fallback_times_for_account(coordinator, account.key)
-        release_remaining_account_phases(coordinator, account.key)
+        release_remaining_account_phases(
+            coordinator,
+            account.key,
+            account.time_priority or None,
+        )
 
 
 def confirmed_bookings_for_target(
@@ -3239,12 +3764,82 @@ def select_retry_accounts(
 ) -> tuple[BookingAccountConfig, ...]:
     """Keep only account slots without a confirmed booking for the target date."""
 
-    confirmed_labels = {
-        booking.account_label for booking in confirmed_bookings
-    }
+    confirmed = tuple(confirmed_bookings)
+
+    def account_has_confirmation(account: BookingAccountConfig) -> bool:
+        account_owner = normalize_booking_recipient(account.username)
+        for booking in confirmed:
+            frozen_owner = normalize_booking_recipient(booking.recipient)
+            if frozen_owner is not None and account_owner is not None:
+                if frozen_owner.casefold() == account_owner.casefold():
+                    return True
+                continue
+            if booking.account_label == account.label:
+                return True
+        return False
+
     return tuple(
-        account for account in accounts if account.label not in confirmed_labels
+        account for account in accounts if not account_has_confirmation(account)
     )
+
+
+def account_is_opted_out_for_date(
+    account: BookingAccountConfig,
+    target_date: date,
+    opt_outs: Sequence[BookingDateOptOut],
+) -> bool:
+    return account_has_booking_date_opt_out(
+        account.username,
+        target_date,
+        opt_outs,
+    )
+
+
+def account_is_scheduled_for_target(
+    account: BookingAccountConfig,
+    target_date: date,
+) -> bool:
+    return bool(account_time_priority_for_target(account, target_date))
+
+
+def account_time_priority_for_target(
+    account: BookingAccountConfig,
+    target_date: date,
+) -> tuple[str, ...]:
+    weekday = target_date.weekday()
+    if weekday not in account.booking_weekdays:
+        return ()
+    if len(account.weekday_time_priorities) == len(ALL_BOOKING_WEEKDAYS):
+        return tuple(account.weekday_time_priorities[weekday])
+    return tuple(account.time_priority)
+
+
+def account_config_for_target(
+    account: BookingAccountConfig,
+    target_date: date,
+) -> BookingAccountConfig:
+    priority = account_time_priority_for_target(account, target_date)
+    return replace(
+        account,
+        time_priority=priority,
+        primary_time=(priority[0] if priority else account.primary_time),
+    )
+
+
+def booking_belongs_to_date_opt_out(
+    booking: ConfirmedBooking,
+    opted_out_accounts: Sequence[BookingAccountConfig],
+) -> bool:
+    frozen_owner = normalize_booking_recipient(booking.recipient)
+    for account in opted_out_accounts:
+        account_owner = normalize_booking_recipient(account.username)
+        if frozen_owner is not None and account_owner is not None:
+            if frozen_owner.casefold() == account_owner.casefold():
+                return True
+            continue
+        if booking.account_label == account.label:
+            return True
+    return False
 
 
 def seed_coordinator_with_confirmed_bookings(
@@ -3254,12 +3849,12 @@ def seed_coordinator_with_confirmed_bookings(
     """Preserve earlier-round time and Court choices during a retry round."""
 
     for booking in confirmed_bookings:
-        account_key = ACCOUNT_KEYS_BY_LABEL.get(booking.account_label)
-        if account_key is None:
+        slot = account_slot_by_label(booking.account_label, os.environ)
+        if slot is None:
             continue
         claim_slot_for_account(
             coordinator,
-            account_key,
+            slot.key,
             SlotPreference(booking.start_time, booking.court_number),
         )
 
@@ -3298,10 +3893,63 @@ async def run_booking(*, retry_missing: bool = False) -> int:
         target_date=coordinator_target_date,
         release_at=release_at,
     )
+    configured_accounts = tuple(
+        account_config_for_target(account, coordinator_target_date)
+        for account in config.accounts
+    )
+    config = replace(config, accounts=configured_accounts)
+    weekday_accounts = tuple(
+        account
+        for account in configured_accounts
+        if account_is_scheduled_for_target(account, coordinator_target_date)
+    )
+    skipped_by_schedule = tuple(
+        account for account in configured_accounts if account not in weekday_accounts
+    )
+    if skipped_by_schedule:
+        config = replace(config, accounts=weekday_accounts)
+        logger.info(
+            "Accounts skipped by their weekday/time selection for %s: %s",
+            format_date_for_site(coordinator_target_date),
+            ", ".join(account.label for account in skipped_by_schedule),
+        )
+    configured_accounts = config.accounts
+    date_opt_outs = load_booking_date_opt_outs()
+    opted_out_accounts = tuple(
+        account
+        for account in configured_accounts
+        if account_is_opted_out_for_date(
+            account,
+            coordinator_target_date,
+            date_opt_outs,
+        )
+    )
+    if opted_out_accounts:
+        config = replace(
+            config,
+            accounts=tuple(
+                account
+                for account in configured_accounts
+                if account not in opted_out_accounts
+            ),
+        )
+        logger.info(
+            "Owner-cancelled account/date slots skipped for %s: %s",
+            format_date_for_site(coordinator_target_date),
+            ", ".join(account.label for account in opted_out_accounts),
+        )
     earlier_confirmations: tuple[ConfirmedBooking, ...] = ()
     if retry_missing:
         earlier_confirmations = confirmed_bookings_for_target(
             coordinator_target_date,
+        )
+        earlier_confirmations = tuple(
+            booking
+            for booking in earlier_confirmations
+            if not booking_belongs_to_date_opt_out(
+                booking,
+                opted_out_accounts,
+            )
         )
         original_accounts = config.accounts
         retry_accounts = select_retry_accounts(

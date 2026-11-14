@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 import booking_cancellation_reminder as reminder_module
+from booking_attempt_records import BookingAttemptRecord
 from booking_cancellation_reminder import (
     REMINDER_SUMMARY,
     SlotReminder,
@@ -15,7 +16,9 @@ from booking_cancellation_reminder import (
     build_reminder_message,
     cancellation_window,
     group_confirmed_bookings,
+    load_account_recipient_map,
     load_sent_reminders,
+    resolve_reminder_recipient,
     reminder_is_due,
     reminder_uid,
     send_due_cancellation_reminders,
@@ -45,6 +48,68 @@ def make_reminder(*bookings):
         start_time=bookings[0].start_time,
         bookings=tuple(bookings),
     )
+
+
+def test_reminder_includes_matching_booking_attempt_record_and_screenshot():
+    booking = ConfirmedBooking(
+        date(2026, 11, 20),
+        "账号A",
+        "19:00",
+        2,
+        "owner@example.com",
+        "live",
+    )
+    reminder = make_reminder(booking)
+    record = BookingAttemptRecord(
+        booking_date=booking.booking_date,
+        account_label=booking.account_label,
+        recipient="owner@example.com",
+        preferred_times=("18:00", "19:00"),
+        attempted_times=("18:00", "19:00"),
+        outcome="confirmed",
+        booked_start_time="19:00",
+        booked_court_number=2,
+        summary=(
+            "The first preferred slot was unavailable, so another enabled "
+            "preferred slot was booked: 19:00 at Court 2."
+        ),
+        advice=(
+            "The first preferred slot may already have been taken before this "
+            "booking run."
+        ),
+        screenshot_path="screenshots/preference-miss.png",
+        recorded_at=datetime(2026, 11, 12, tzinfo=ZoneInfo("Europe/London")),
+    )
+    settings = EmailSettings(
+        sender="sender@example.com",
+        password="secret",
+        recipients=("owner@example.com",),
+        smtp_host="smtp.example.com",
+        smtp_port=465,
+    )
+
+    message = build_reminder_message(
+        settings,
+        reminder,
+        "owner@example.com",
+        "Europe/London",
+        attempt_record=record,
+        attempt_screenshot=("preference-miss.png", b"png-bytes"),
+    )
+
+    plain_part = next(
+        part for part in message.walk() if part.get_content_type() == "text/plain"
+    )
+    assert "Booking attempt record" in plain_part.get_content()
+    assert "Preferred slot order: 18:00 → 19:00" in plain_part.get_content()
+    assert "The first preferred slot was unavailable" in plain_part.get_content()
+    attachments = [
+        part
+        for part in message.walk()
+        if part.get_content_disposition() == "attachment"
+    ]
+    assert len(attachments) == 1
+    assert attachments[0].get_filename() == "preference-miss.png"
 
 
 def make_settings(*recipients):
@@ -140,6 +205,35 @@ def test_keeps_each_booking_account_as_a_separate_reminder():
         ("18:00", "账号A", (1,)),
         ("18:00", "账号B", (2,)),
     ]
+
+
+def test_replaced_accounts_in_same_slot_get_separate_owner_reminders():
+    bookings = (
+        ConfirmedBooking(
+            date(2026, 10, 7),
+            "账号A",
+            "18:00",
+            1,
+            "previous-owner@soton.ac.uk",
+        ),
+        ConfirmedBooking(
+            date(2026, 10, 7),
+            "账号A",
+            "18:00",
+            2,
+            "current-owner@soton.ac.uk",
+        ),
+    )
+
+    groups = group_confirmed_bookings(bookings)
+
+    assert len(groups) == 2
+    assert {
+        resolve_reminder_recipient(group, {}) for group in groups
+    } == {
+        "previous-owner@soton.ac.uk",
+        "current-owner@soton.ac.uk",
+    }
 
 
 def test_cancellation_window_is_exactly_five_to_four_hours_before_slot():
@@ -238,6 +332,53 @@ def test_message_is_private_to_one_recipient_and_contains_calendar_alternative()
     assert calendar_parts[0].get_param("method") == "REQUEST"
     assert calendar_parts[0]["Content-Class"] == "urn:content-classes:calendarmessage"
     assert REMINDER_SUMMARY in calendar_parts[0].get_content()
+
+
+def test_frozen_booking_owner_wins_after_account_slot_is_replaced():
+    booking = ConfirmedBooking(
+        date(2026, 10, 7),
+        "账号A",
+        "18:00",
+        1,
+        "actual-owner@soton.ac.uk",
+    )
+
+    recipient = resolve_reminder_recipient(
+        make_reminder(booking),
+        {"账号A": "replacement@soton.ac.uk"},
+    )
+
+    assert recipient == "actual-owner@soton.ac.uk"
+
+
+def test_invalid_unrelated_legacy_username_is_ignored(monkeypatch):
+    monkeypatch.setenv("GYM_USERNAME", "owner-a@soton.ac.uk")
+    monkeypatch.setenv("SECONDARY_GYM_USERNAME", "123")
+    monkeypatch.setenv("TERTIARY_GYM_USERNAME", "")
+
+    assert load_account_recipient_map() == {
+        "账号A": "owner-a@soton.ac.uk"
+    }
+
+
+def test_unverified_fallback_is_marked_in_message_and_calendar():
+    message = build_reminder_message(
+        make_settings("recipient@soton.ac.uk"),
+        make_reminder(),
+        "recipient@soton.ac.uk",
+        "Europe/London",
+        generated_at=datetime(2026, 9, 29, 12, 0, tzinfo=ZoneInfo("UTC")),
+        unverified=True,
+    )
+
+    plain_body = message.get_body(preferencelist=("plain",)).get_content()
+    calendar_body = next(
+        part.get_content()
+        for part in message.walk()
+        if part.get_content_type() == "text/calendar"
+    ).replace("\r\n ", "").replace("\n ", "")
+    assert "uses local booking records and is unverified" in plain_body
+    assert "uses local booking records and is unverified" in calendar_body
 
 
 def test_test_and_production_invites_use_distinct_uids():
