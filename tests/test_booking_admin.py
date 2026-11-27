@@ -450,6 +450,11 @@ def test_save_rules_updates_only_one_accounts_weekday_rows(monkeypatch):
         def _redirect(self, location):
             redirected.append(location)
 
+    monkeypatch.setattr(
+        booking_admin,
+        "load_admin_values",
+        lambda: {"BOOKING_ACCOUNT_SLOT_COUNT": "3"},
+    )
     monkeypatch.setattr(booking_admin, "update_dotenv", saved.update)
     form = {
         "account": ["account_a"],
