@@ -513,7 +513,9 @@ def send_due_cancellation_reminders(
     settings: EmailSettings | None = None,
     account_recipients: dict[str, str] | None = None,
 ) -> int:
-    effective_settings = settings or load_email_settings()
+    # Cancellation invitations address the actual booking owner directly, so a
+    # group-report recipient list is not required for this notification type.
+    effective_settings = settings or load_email_settings(allow_empty_recipients=True)
     effective_account_recipients = (
         dict(account_recipients)
         if account_recipients is not None

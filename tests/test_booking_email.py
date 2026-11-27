@@ -830,3 +830,29 @@ def test_load_email_settings_reads_explicit_app_password_file(tmp_path, monkeypa
 
     assert settings.password == "file-app-password"
     assert settings.recipients == ("recipient@example.com",)
+
+
+def test_load_email_settings_allows_no_report_recipients_when_requested(
+    tmp_path,
+    monkeypatch,
+):
+    reference_script = tmp_path / "send_ip_email.py"
+    reference_script.write_text(
+        '\n'.join(
+            (
+                'SENDER_EMAIL = "sender@example.com"',
+                'APP_PASSWORD = "app-password"',
+            )
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("BOOKING_EMAIL_REFERENCE_SCRIPT", str(reference_script))
+    monkeypatch.delenv("BOOKING_EMAIL_FROM", raising=False)
+    monkeypatch.delenv("BOOKING_EMAIL_APP_PASSWORD", raising=False)
+    monkeypatch.setenv("BOOKING_EMAIL_TO", "")
+
+    settings = load_email_settings(allow_empty_recipients=True)
+
+    assert settings.sender == "sender@example.com"
+    assert settings.password == "app-password"
+    assert settings.recipients == ()

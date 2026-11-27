@@ -122,7 +122,7 @@ def _read_legacy_string_constants(path: Path) -> dict[str, str]:
     return values
 
 
-def load_email_settings() -> EmailSettings:
+def load_email_settings(*, allow_empty_recipients: bool = False) -> EmailSettings:
     reference_path = Path(
         os.getenv(
             "BOOKING_EMAIL_REFERENCE_SCRIPT",
@@ -165,7 +165,7 @@ def load_email_settings() -> EmailSettings:
         for name, value in (
             ("sender", sender),
             ("app password", password),
-            ("recipient", recipients),
+            *( () if allow_empty_recipients else (("recipient", recipients),) ),
         )
         if not value
     ]
