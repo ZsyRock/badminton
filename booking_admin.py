@@ -13,6 +13,7 @@ import stat
 import tempfile
 import threading
 import time
+from dataclasses import dataclass
 from datetime import date, datetime
 from http import HTTPStatus
 from http.cookies import SimpleCookie
@@ -73,6 +74,7 @@ MAX_LOGIN_FAILURES = 8
 MAX_CREDENTIAL_VALIDATIONS = 8
 MAX_GLOBAL_CREDENTIAL_VALIDATIONS = 20
 CREDENTIAL_VALIDATION_WINDOW_SECONDS = 15 * 60
+PENDING_ACCOUNT_TIMEOUT_SECONDS = 10 * 60
 ENV_WRITE_LOCK = threading.RLock()
 OFFICIAL_BOOKING_URL = DEFAULT_BOOKING_URL
 
@@ -84,6 +86,23 @@ ACCOUNT_SLOT_BY_KEY = {slot.key: slot for slot in ACCOUNT_SLOTS}
 
 class CredentialValidationUnavailable(RuntimeError):
     """Raised when credentials cannot be checked because the site is unavailable."""
+
+
+@dataclass(frozen=True)
+class PendingAccountSlotView:
+    """A temporary login position that has not changed the saved account count."""
+
+    slot: AccountSlotSpec
+    token: str
+    remaining_seconds: int
+
+
+@dataclass
+class _PendingAccountSlot:
+    slot: AccountSlotSpec
+    token: str
+    expires_at: float
+    activating: bool = False
 
 
 def weekday_priority_environment_name(
@@ -203,15 +222,12 @@ def render_playable_slots_summary(
         preference_forecast_date=forecast_date,
     )
     marker = "<h2>Playable Slots Summary</h2>"
-    marker_index = report_html.find(marker)
-    if marker_index < 0:
+    if marker not in report_html:
         raise ValueError("Playable Slots Summary table was not generated")
-    if reconciliation.unverified_accounts:
-        notice_marker = '<p style="background:#fff2cc;padding:10px 12px">'
-        notice_index = report_html.find(notice_marker)
-        if 0 <= notice_index < marker_index:
-            return report_html[notice_index:]
-    return report_html[marker_index:]
+    # Keep the same real-time "Today's playable slots" summary that heads the
+    # daily email immediately above the dashboard table.  It includes the
+    # live-verification warning where one is needed.
+    return report_html
 
 
 def parse_bool(value: str | None, *, default: bool) -> bool:
@@ -363,23 +379,6 @@ def update_dotenv(
         finally:
             if os.path.exists(temporary_name):
                 os.unlink(temporary_name)
-
-
-def add_account_slot(env_file: Path = ENV_FILE) -> AccountSlotSpec:
-    """Atomically append one stable account position for concurrent browsers."""
-
-    with ENV_WRITE_LOCK:
-        values = load_admin_values(env_file)
-        current_count = account_slot_count(values)
-        if current_count >= MAX_ACCOUNT_SLOT_COUNT:
-            raise ValueError("The maximum supported account count has been reached")
-        update_dotenv(
-            {ACCOUNT_SLOT_COUNT_ENV: str(current_count + 1)},
-            env_file,
-        )
-        return account_slots(
-            {ACCOUNT_SLOT_COUNT_ENV: str(current_count + 1)}
-        )[-1]
 
 
 async def _validate_booking_credentials_async(
@@ -619,6 +618,7 @@ def render_page(
     base_path: str = "",
     *,
     message_is_error: bool = False,
+    pending_account: PendingAccountSlotView | None = None,
 ) -> str:
     action_prefix = html.escape(base_path.rstrip("/"))
     official_booking_url = html.escape(OFFICIAL_BOOKING_URL, quote=True)
@@ -763,7 +763,25 @@ def render_page(
             """
         )
 
-    if len(visible_slots) < MAX_ACCOUNT_SLOT_COUNT:
+    if pending_account is not None:
+        pending_slot = pending_account.slot
+        cards.append(
+            f"""
+            <article class="account-card pending-account-card">
+              <div class="account-heading"><h3>{pending_slot.display_name}</h3><span class="status offline">Awaiting login</span></div>
+              <form method="post" action="{action_prefix}/account/login" class="login-form">
+                <input type="hidden" name="csrf" value="{html.escape(csrf_token)}">
+                <input type="hidden" name="account" value="{pending_slot.key}">
+                <input type="hidden" name="pending_token" value="{html.escape(pending_account.token)}">
+                <label>Email or username<input name="username" type="text" autocomplete="username" required maxlength="254"></label>
+                <label>Password<input name="password" type="password" autocomplete="current-password" required maxlength="512"></label>
+                <button type="submit">Verify and activate</button>
+                <p class="credential-help">This temporary login box closes automatically after 10 minutes. The account position is created only after a successful login test. Check your details on the <a href="{official_booking_url}" target="_blank" rel="noopener noreferrer">Southampton Sport booking website</a>.</p>
+              </form>
+            </article>
+            """
+        )
+    elif len(visible_slots) < MAX_ACCOUNT_SLOT_COUNT:
         cards.append(
             f"""
             <form method="post" action="{action_prefix}/account/add" class="account-card add-account-card">
@@ -785,6 +803,12 @@ def render_page(
             "<h2>Playable Slots Summary</h2>"
             '<p class="hint">The booking history is temporarily unavailable.</p>'
         )
+    pending_expiry_script = (
+        "setTimeout(() => window.location.reload(), "
+        f"{pending_account.remaining_seconds * 1000 + 250});"
+        if pending_account is not None
+        else ""
+    )
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -809,7 +833,7 @@ def render_page(
     .sortable {{ display:flex; flex-wrap:wrap; gap:8px; list-style:none; margin:4px 0 0; padding:0; }} .sortable li {{ display:flex; align-items:center; gap:7px; border:1px solid #cbd5e1; border-radius:9px; background:var(--soft); padding:8px 10px; cursor:grab; user-select:none; }} .sortable li.dragging {{ opacity:.35; }} .sortable input {{ width:auto; }} .handle {{ color:#8291a3; letter-spacing:-4px; margin-right:3px; }}
     .flash {{ background:#ecfdf3; color:#166534; border:1px solid #bbf7d0; padding:12px 15px; border-radius:12px; margin-bottom:18px; }} .flash.error {{ background:#fff1f0; color:#9f1c13; border-color:#f3b7b2; }} .save {{ margin-top:18px; min-width:180px; }}
     .notice {{ margin:16px 0 20px; padding:16px 18px; background:white; border:1px solid var(--line); border-radius:14px; }} .notice p {{ margin:0; }} .notice .urgent {{ margin-top:10px; padding:10px 12px; border-radius:9px; background:#fff2cc; color:#7a4b00; }}
-    .schedule-table {{ overflow:hidden; margin-bottom:20px; }} .schedule-table table {{ width:100%; min-width:0 !important; table-layout:fixed; font-size:clamp(10px,1.25vw,14px) !important; }} .schedule-table .booking-summary-table {{ display:grid; grid-template-columns:var(--summary-grid-columns); }} .schedule-table .booking-summary-table colgroup {{ display:none; }} .schedule-table .booking-summary-table thead,.schedule-table .booking-summary-table tbody,.schedule-table .booking-summary-table tr {{ display:contents; }} .schedule-table .booking-summary-table thead th {{ background:#d9eaf7; }} .schedule-table .booking-summary-table .forecast-row td {{ border-top:3px solid #64748b !important; }} .schedule-table th,.schedule-table td {{ padding:6px 3px !important; overflow-wrap:anywhere; }} .schedule-table .date-column {{ width:auto !important; max-width:none !important; min-width:0 !important; white-space:nowrap !important; }} .schedule-table .coming-column {{ white-space:normal !important; font-size:inherit !important; }} .schedule-table .slot-column {{ width:auto !important; min-width:0 !important; }} .schedule-table .gap-column {{ width:auto !important; min-width:0 !important; padding:1px 0 !important; font-size:7px !important; line-height:1 !important; overflow-wrap:normal; }} .schedule-table th.gap-column {{ font-size:clamp(9px,.9vw,11px) !important; font-weight:700; }}
+    .schedule-table {{ overflow:hidden; margin-bottom:20px; }} .schedule-table table {{ width:100%; min-width:0 !important; table-layout:fixed; font-size:clamp(10px,1.25vw,14px) !important; }} .schedule-table .booking-summary-table {{ display:grid; grid-template-columns:var(--summary-grid-columns); }} .schedule-table .booking-summary-table colgroup {{ display:none; }} .schedule-table .booking-summary-table thead,.schedule-table .booking-summary-table tbody,.schedule-table .booking-summary-table tr {{ display:contents; }} .schedule-table .booking-summary-table thead th {{ background:#d9eaf7; }} .schedule-table .booking-summary-table .forecast-row td {{ border-top:3px solid #64748b !important; }} .schedule-table th,.schedule-table td {{ display:flex !important; align-items:center !important; justify-content:center !important; text-align:center !important; vertical-align:middle !important; padding:6px 3px !important; overflow-wrap:anywhere; }} .schedule-table .date-column {{ width:auto !important; max-width:none !important; min-width:0 !important; white-space:nowrap !important; }} .schedule-table .coming-column {{ flex-direction:column; white-space:normal !important; font-size:inherit !important; }} .schedule-table .slot-column {{ width:auto !important; min-width:0 !important; }} .schedule-table .gap-column {{ width:auto !important; min-width:0 !important; padding:1px 0 !important; font-size:7px !important; line-height:1 !important; overflow-wrap:normal; }} .schedule-table th.gap-column {{ font-size:clamp(9px,.9vw,11px) !important; font-weight:700; }}
     .security,.credential-help {{ font-size:13px; color:#64748b; margin-top:18px; }} .credential-help {{ margin:2px 0 0; }} a {{ color:#155eef; }}
     @media(max-width:780px) {{ .grid {{ grid-template-columns:1fr; }} main {{ width:min(100% - 16px,1080px); margin-top:16px; }} .panel {{ padding:14px; }} .rule-summary {{ padding:14px; }} .rule-content {{ padding:0 12px 14px; }} .weekday-rule-row {{ grid-template-columns:58px minmax(0,1fr); padding:8px; gap:7px; }} .sortable {{ gap:5px; }} .sortable li {{ padding:6px 7px; }} .weekday-priority .sortable li {{ gap:4px; padding:5px 6px; font-size:12px; }} .weekday-priority .handle {{ margin-right:0; font-size:10px; }} .weekday-priority>.hint {{ font-size:12px; }} .rule-footer {{ align-items:stretch; flex-direction:column; }} .rule-footer .save {{ width:100%; }} .schedule-table table {{ font-size:9px !important; }} }}
   </style>
@@ -849,6 +873,7 @@ def render_page(
     const button = form.querySelector('button[type="submit"]'); button.disabled = true; button.textContent = 'Saving…';
   }}));
   document.querySelectorAll('.login-form').forEach(form => form.addEventListener('submit', () => {{ const button = form.querySelector('button[type="submit"]'); button.disabled = true; button.textContent = 'Verifying login…'; }}));
+  {pending_expiry_script}
   const scheduleSummary = document.getElementById('schedule-summary');
   async function refreshScheduleSummary() {{
     if (!scheduleSummary || document.hidden) return;
@@ -923,13 +948,15 @@ class BookingAdminHandler(BaseHTTPRequestHandler):
         *,
         status: HTTPStatus,
     ) -> None:
+        values = load_admin_values()
         self._send_html(
             render_page(
-                load_admin_values(),
+                values,
                 self.admin_token,
                 message,
                 self.public_base_path,
                 message_is_error=True,
+                pending_account=self.server.pending_account_slot(values),  # type: ignore[attr-defined]
             ),
             status=status,
         )
@@ -1036,12 +1063,14 @@ class BookingAdminHandler(BaseHTTPRequestHandler):
             self._send_html(render_login_page(self.public_base_path))
             return
         message = query.get("message", [""])[0][:240]
+        values = load_admin_values()
         self._send_html(
             render_page(
-                load_admin_values(),
+                values,
                 self.admin_token,
                 message,
                 self.public_base_path,
+                pending_account=self.server.pending_account_slot(values),  # type: ignore[attr-defined]
             )
         )
 
@@ -1134,13 +1163,13 @@ class BookingAdminHandler(BaseHTTPRequestHandler):
         return slot
 
     def _add_account_slot(self) -> None:
-        added_slot = add_account_slot()
+        pending = self.server.create_pending_account_slot()  # type: ignore[attr-defined]
         self._redirect(
             self._public_location("/?")
             + urlencode(
                 {
                     "message": (
-                        f"Account slot {added_slot.index_name} added."
+                        f"{pending.slot.display_name} login opened for 10 minutes."
                     )
                 }
             )
@@ -1173,7 +1202,22 @@ class BookingAdminHandler(BaseHTTPRequestHandler):
         )
 
     def _login_account(self, form: Mapping[str, list[str]]) -> None:
-        slot = self._slot_from_form(form)
+        account_key = form.get("account", [""])[0]
+        slot = account_slot_by_key(account_key, load_admin_values())
+        pending_token = form.get("pending_token", [""])[0]
+        is_pending = slot is None
+        if is_pending:
+            pending = self.server.pending_account_slot()  # type: ignore[attr-defined]
+            if (
+                pending is None
+                or pending.slot.key != account_key
+                or not pending_token
+                or not secrets.compare_digest(pending.token, pending_token)
+            ):
+                raise ValueError(
+                    "This temporary account login has expired. Click Add account again."
+                )
+            slot = pending.slot
         username = form.get("username", [""])[0].strip()
         password = form.get("password", [""])[0]
         if not username or len(username) > 254:
@@ -1190,6 +1234,8 @@ class BookingAdminHandler(BaseHTTPRequestHandler):
                 status=HTTPStatus.TOO_MANY_REQUESTS,
             )
             return
+        pending_activation_started = False
+        pending_committed = False
         try:
             client_key = self._login_client_key()
             if not self.server.begin_credential_validation(client_key):  # type: ignore[attr-defined]
@@ -1199,6 +1245,18 @@ class BookingAdminHandler(BaseHTTPRequestHandler):
                 )
                 return
 
+            if is_pending:
+                pending_activation_started = self.server.begin_pending_account_activation(  # type: ignore[attr-defined]
+                    slot.key,
+                    pending_token,
+                )
+                if not pending_activation_started:
+                    self._send_control_error(
+                        "This temporary account login expired or is already being verified. No credentials were saved; click Add account again if needed.",
+                        status=HTTPStatus.CONFLICT,
+                    )
+                    return
+
             values = load_admin_values()
             booking_url = (
                 values.get("BOOKING_URL", "").strip() or OFFICIAL_BOOKING_URL
@@ -1207,13 +1265,28 @@ class BookingAdminHandler(BaseHTTPRequestHandler):
                 values.get("TIMEZONE", "").strip() or "Europe/London"
             )
             try:
-                activate_account_after_validation(
-                    slot,
-                    username,
-                    password,
-                    booking_url=booking_url,
-                    timezone_name=timezone_name,
-                )
+                if is_pending:
+                    validate_booking_credentials(
+                        username,
+                        password,
+                        booking_url,
+                        timezone_name,
+                    )
+                    self.server.commit_pending_account_activation(  # type: ignore[attr-defined]
+                        slot.key,
+                        pending_token,
+                        username,
+                        password,
+                    )
+                    pending_committed = True
+                else:
+                    activate_account_after_validation(
+                        slot,
+                        username,
+                        password,
+                        booking_url=booking_url,
+                        timezone_name=timezone_name,
+                    )
             except AuthenticationError:
                 self._send_control_error(
                     "Login failed: the username or password was rejected. Check the credentials on the Southampton Sport booking website and try again. No credentials were saved.",
@@ -1233,6 +1306,11 @@ class BookingAdminHandler(BaseHTTPRequestHandler):
                 )
                 return
         finally:
+            if pending_activation_started and not pending_committed:
+                self.server.release_pending_account_activation(  # type: ignore[attr-defined]
+                    slot.key,
+                    pending_token,
+                )
             validation_lock.release()
 
         self._redirect(
@@ -1331,17 +1409,140 @@ class BookingAdminServer(ThreadingHTTPServer):
         password_record: str = "",
         public_base_path: str = DEFAULT_PUBLIC_PATH,
         password_required: bool = False,
+        *,
+        env_file: Path = ENV_FILE,
+        monotonic_clock: Callable[[], float] = time.monotonic,
+        pending_account_timeout_seconds: int = PENDING_ACCOUNT_TIMEOUT_SECONDS,
     ):
         self.admin_token = token
         self.admin_password_record = password_record
         self.password_required = password_required
         self.public_base_path = public_base_path.rstrip("/")
+        self.env_file = env_file
+        self.monotonic_clock = monotonic_clock
+        self.pending_account_timeout_seconds = pending_account_timeout_seconds
+        self.pending_account_lock = threading.RLock()
+        self._pending_account: _PendingAccountSlot | None = None
         self.login_failures: dict[str, list[float]] = {}
         self.login_failure_lock = threading.Lock()
         self.credential_validation_attempts: dict[str, list[float]] = {}
         self.credential_validation_attempt_lock = threading.Lock()
         self.credential_validation_execution_lock = threading.Lock()
         super().__init__(address, BookingAdminHandler)
+
+    def _pending_account_view_locked(
+        self,
+        values: Mapping[str, str],
+    ) -> PendingAccountSlotView | None:
+        pending = self._pending_account
+        if pending is None:
+            return None
+        current_count = account_slot_count(values)
+        now = self.monotonic_clock()
+        if pending.slot.position != current_count or (
+            not pending.activating and now >= pending.expires_at
+        ):
+            self._pending_account = None
+            return None
+        return PendingAccountSlotView(
+            pending.slot,
+            pending.token,
+            max(1, int(pending.expires_at - now + 0.999)),
+        )
+
+    def pending_account_slot(
+        self,
+        values: Mapping[str, str] | None = None,
+    ) -> PendingAccountSlotView | None:
+        with self.pending_account_lock:
+            return self._pending_account_view_locked(
+                load_admin_values(self.env_file) if values is None else values
+            )
+
+    def create_pending_account_slot(self) -> PendingAccountSlotView:
+        """Open a temporary next-index login without changing saved config."""
+
+        with self.pending_account_lock:
+            values = load_admin_values(self.env_file)
+            existing = self._pending_account_view_locked(values)
+            if existing is not None:
+                return existing
+            current_count = account_slot_count(values)
+            if current_count >= MAX_ACCOUNT_SLOT_COUNT:
+                raise ValueError("The maximum supported account count has been reached")
+            slot = account_slots(
+                {ACCOUNT_SLOT_COUNT_ENV: str(current_count + 1)}
+            )[-1]
+            self._pending_account = _PendingAccountSlot(
+                slot=slot,
+                token=secrets.token_urlsafe(24),
+                expires_at=(
+                    self.monotonic_clock()
+                    + self.pending_account_timeout_seconds
+                ),
+            )
+            return self._pending_account_view_locked(values)  # type: ignore[return-value]
+
+    def begin_pending_account_activation(self, key: str, token: str) -> bool:
+        with self.pending_account_lock:
+            pending = self._pending_account
+            view = self._pending_account_view_locked(
+                load_admin_values(self.env_file)
+            )
+            if (
+                pending is None
+                or view is None
+                or view.slot.key != key
+                or not secrets.compare_digest(view.token, token)
+                or pending.activating
+            ):
+                return False
+            pending.activating = True
+            return True
+
+    def release_pending_account_activation(self, key: str, token: str) -> None:
+        with self.pending_account_lock:
+            pending = self._pending_account
+            if (
+                pending is not None
+                and pending.slot.key == key
+                and secrets.compare_digest(pending.token, token)
+            ):
+                pending.activating = False
+                self._pending_account_view_locked(
+                    load_admin_values(self.env_file)
+                )
+
+    def commit_pending_account_activation(
+        self,
+        key: str,
+        token: str,
+        username: str,
+        password: str,
+    ) -> None:
+        """Atomically turn the verified temporary position into a real account."""
+
+        with self.pending_account_lock, ENV_WRITE_LOCK:
+            pending = self._pending_account
+            values = load_admin_values(self.env_file)
+            if (
+                pending is None
+                or not pending.activating
+                or pending.slot.key != key
+                or not secrets.compare_digest(pending.token, token)
+                or pending.slot.position != account_slot_count(values)
+            ):
+                raise ValueError("The temporary account position is no longer available")
+            update_dotenv(
+                {
+                    ACCOUNT_SLOT_COUNT_ENV: str(account_slot_count(values) + 1),
+                    pending.slot.enabled_name: "true",
+                    pending.slot.username_name: username,
+                    pending.slot.password_name: password,
+                },
+                self.env_file,
+            )
+            self._pending_account = None
 
     def _recent_login_failures(self, client_key: str) -> list[float]:
         cutoff = time.monotonic() - LOGIN_WINDOW_SECONDS

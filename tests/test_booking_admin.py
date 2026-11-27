@@ -67,14 +67,103 @@ def test_page_renders_dynamic_account_and_trailing_add_button(monkeypatch):
     assert "Save Account D" in page
 
 
-def test_add_account_slot_persists_only_the_next_index(tmp_path):
+def test_schedule_table_centres_every_header_and_cell(monkeypatch):
+    monkeypatch.setattr(
+        booking_admin,
+        "render_playable_slots_summary",
+        lambda _values: "<h2>Playable Slots Summary</h2><table></table>",
+    )
+
+    page = booking_admin.render_page({}, "csrf-token")
+
+    assert ".schedule-table th,.schedule-table td { display:flex !important;" in page
+    assert "align-items:center !important; justify-content:center !important;" in page
+    assert "text-align:center !important; vertical-align:middle !important;" in page
+    assert ".schedule-table .coming-column { flex-direction:column;" in page
+
+
+def test_add_account_slot_is_temporary_until_login_succeeds(tmp_path):
     env_file = tmp_path / ".env"
     env_file.write_text("BOOKING_ACCOUNT_SLOT_COUNT='3'\n", encoding="utf-8")
+    now = [100.0]
+    server = booking_admin.BookingAdminServer(
+        ("127.0.0.1", 0),
+        "test-token",
+        env_file=env_file,
+        monotonic_clock=lambda: now[0],
+    )
+    try:
+        pending = server.create_pending_account_slot()
 
-    added = booking_admin.add_account_slot(env_file)
+        assert pending.slot.index_name == "D"
+        assert dotenv_values(env_file)["BOOKING_ACCOUNT_SLOT_COUNT"] == "3"
+        assert server.pending_account_slot() is not None
 
-    assert added.index_name == "D"
-    assert dotenv_values(env_file)["BOOKING_ACCOUNT_SLOT_COUNT"] == "4"
+        now[0] += 601
+        assert server.pending_account_slot() is None
+        assert dotenv_values(env_file)["BOOKING_ACCOUNT_SLOT_COUNT"] == "3"
+    finally:
+        server.server_close()
+
+
+def test_pending_account_is_persisted_only_after_verified_activation(tmp_path):
+    env_file = tmp_path / ".env"
+    env_file.write_text("BOOKING_ACCOUNT_SLOT_COUNT='3'\n", encoding="utf-8")
+    server = booking_admin.BookingAdminServer(
+        ("127.0.0.1", 0),
+        "test-token",
+        env_file=env_file,
+    )
+    try:
+        pending = server.create_pending_account_slot()
+        assert server.begin_pending_account_activation(
+            pending.slot.key,
+            pending.token,
+        )
+        server.commit_pending_account_activation(
+            pending.slot.key,
+            pending.token,
+            "new@example.com",
+            "new-password",
+        )
+
+        values = dotenv_values(env_file)
+        assert values["BOOKING_ACCOUNT_SLOT_COUNT"] == "4"
+        assert values["ACCOUNT_D_BOOKING_ENABLED"] == "true"
+        assert values["ACCOUNT_D_GYM_USERNAME"] == "new@example.com"
+        assert values["ACCOUNT_D_GYM_PASSWORD"] == "new-password"
+        assert server.pending_account_slot() is None
+    finally:
+        server.server_close()
+
+
+def test_page_renders_pending_login_without_pending_preferences(monkeypatch):
+    monkeypatch.setattr(
+        booking_admin,
+        "render_playable_slots_summary",
+        lambda _values: "<h2>Playable Slots Summary</h2>",
+    )
+    pending_slot = booking_admin.account_slots(
+        {"BOOKING_ACCOUNT_SLOT_COUNT": "4"}
+    )[-1]
+    pending = booking_admin.PendingAccountSlotView(
+        pending_slot,
+        "pending-token",
+        600,
+    )
+
+    page = booking_admin.render_page(
+        {"BOOKING_ACCOUNT_SLOT_COUNT": "3"},
+        "csrf-token",
+        pending_account=pending,
+    )
+
+    assert "Account D" in page
+    assert "Awaiting login" in page
+    assert 'name="pending_token" value="pending-token"' in page
+    assert "Save Account D" not in page
+    assert 'action="/account/add"' not in page
+    assert "setTimeout(() => window.location.reload(), 600250);" in page
 
 
 def test_logout_credentials_are_retained_for_read_only_monitoring(tmp_path):
@@ -412,3 +501,35 @@ def test_web_schedule_marks_log_fallback_as_unverified(monkeypatch):
     assert "Live verification was unavailable for Account B" in schedule
     assert "unverified" in schedule
     assert "Court 2" in schedule
+
+
+def test_web_schedule_includes_todays_playable_slots_summary(monkeypatch):
+    booking = ConfirmedBooking(
+        date(2026, 11, 8),
+        "账号A",
+        "18:00",
+        1,
+        "owner-a@example.com",
+    )
+    monkeypatch.setattr(
+        booking_admin,
+        "collect_confirmed_bookings",
+        lambda _logs_dir: (booking,),
+    )
+    monkeypatch.setattr(
+        booking_admin,
+        "collect_attempted_booking_dates",
+        lambda _logs_dir: (),
+    )
+    monkeypatch.setattr(booking_live, "load_snapshot", lambda _path: None)
+
+    schedule = booking_admin.render_playable_slots_summary(
+        {"TIMEZONE": "Europe/London"},
+        now=datetime(2026, 11, 8, 9, 55, tzinfo=ZoneInfo("Europe/London")),
+    )
+
+    assert "Today&#x27;s playable slots are:" in schedule
+    assert "18:00 at Court 1" in schedule
+    assert schedule.index("Today&#x27;s playable slots are:") < schedule.index(
+        "Playable Slots Summary"
+    )

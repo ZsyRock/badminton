@@ -64,6 +64,7 @@ AUTHENTICATION_FAILURE_PATTERNS = (
     "account is locked",
 )
 MIDNIGHT_PREWARM_WINDOW_SECONDS = 120
+RETRY_RELEASE_TIMES = ("08:00", "16:00")
 MAX_ACCOUNT_SESSION_ATTEMPTS = 3
 ACCOUNT_RETRY_DELAY_SECONDS = 2
 COORDINATION_WAIT_TIMEOUT_SECONDS = 5
@@ -360,6 +361,27 @@ def should_use_midnight_prewarm(
         return False
     seconds_until_midnight = seconds_until_next_local_midnight(timezone_name, now=now)
     return 0 < seconds_until_midnight <= prewarm_window_seconds
+
+
+def next_retry_release_at(
+    timezone_name: str = DEFAULT_TIMEZONE,
+    now: datetime | None = None,
+    prewarm_window_seconds: int = MIDNIGHT_PREWARM_WINDOW_SECONDS,
+) -> datetime | None:
+    """Return an imminent 08:00/16:00 release boundary for retry prewarming."""
+
+    local_now = get_local_now(timezone_name, now=now)
+    for release_time in RETRY_RELEASE_TIMES:
+        parsed_time = datetime.strptime(release_time, "%H:%M").time()
+        candidate = datetime.combine(
+            local_now.date(),
+            parsed_time,
+            tzinfo=local_now.tzinfo,
+        )
+        seconds_until_release = (candidate - local_now).total_seconds()
+        if 0 < seconds_until_release <= prewarm_window_seconds:
+            return candidate
+    return None
 
 
 def compute_target_date_after_next_local_midnight(
@@ -3183,7 +3205,7 @@ async def run_account_booking_session(
         local_now = get_local_now(config.timezone_name)
         if coordinator.release_at is not None and local_now < coordinator.release_at:
             logger.info(
-                "Prewarming the direct Court page for %s before midnight.",
+                "Prewarming the direct Court page for %s before the scheduled release.",
                 format_date_for_site(target_date),
             )
             direct_preloaded = await try_open_direct_available_spaces(
@@ -3213,7 +3235,7 @@ async def run_account_booking_session(
             )
             if wait_seconds > 0:
                 logger.info(
-                    "Midnight prewarm mode is waiting %.3fs before the release-time refresh or search.",
+                    "Release-time prewarm mode is waiting %.3fs before the refresh or search.",
                     wait_seconds,
                 )
                 await page.wait_for_timeout(int(wait_seconds * 1000))
@@ -3545,7 +3567,9 @@ async def run_account_booking(
     )
     if coordinator.release_at is not None:
         logger.info(
-            "Midnight prewarm mode is active. Retries will keep the fixed target date %s.",
+            "Release-time prewarm mode is active for %s. Retries will keep "
+            "the fixed target date %s.",
+            coordinator.release_at.strftime("%H:%M:%S"),
             format_date_for_site(coordinator.target_date),
         )
     if config.target_date_override:
@@ -3859,20 +3883,40 @@ def seed_coordinator_with_confirmed_bookings(
         )
 
 
-async def run_booking(*, retry_missing: bool = False) -> int:
+async def run_booking(
+    *,
+    retry_missing: bool = False,
+    prewarm_retry: bool = False,
+) -> int:
     config = load_config()
     logger, log_path = setup_logging(config.timezone_name)
     logger.info("Log file: %s", log_path)
 
     browser = None
     run_now = datetime.now(timezone.utc)
-    prewarm_mode = should_use_midnight_prewarm(
+    midnight_prewarm = should_use_midnight_prewarm(
         timezone_name=config.timezone_name,
         target_date_override=config.target_date_override,
         now=run_now,
     )
+    retry_release_at = (
+        next_retry_release_at(config.timezone_name, now=run_now)
+        if retry_missing and prewarm_retry
+        else None
+    )
     release_at: datetime | None = None
-    if prewarm_mode:
+    if retry_release_at is not None:
+        release_at = retry_release_at
+        coordinator_target_date, _ = resolve_target_date(
+            timezone_name=config.timezone_name,
+            target_date_override=config.target_date_override,
+            now=run_now,
+        )
+        logger.info(
+            "Scheduled retry prewarm will refresh at %s.",
+            release_at.strftime("%Y-%m-%d %H:%M:%S %Z"),
+        )
+    elif midnight_prewarm:
         local_now = get_local_now(config.timezone_name, now=run_now)
         release_at = datetime.combine(
             local_now.date() + timedelta(days=1),
@@ -4031,12 +4075,28 @@ def build_argument_parser() -> argparse.ArgumentParser:
             "only the remaining enabled accounts"
         ),
     )
+    parser.add_argument(
+        "--prewarm-retry",
+        action="store_true",
+        help=(
+            "when started shortly before 08:00 or 16:00, log in and preload "
+            "the Court page before refreshing exactly at the boundary"
+        ),
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = build_argument_parser().parse_args(argv)
-    return asyncio.run(run_booking(retry_missing=args.retry_missing))
+    parser = build_argument_parser()
+    args = parser.parse_args(argv)
+    if args.prewarm_retry and not args.retry_missing:
+        parser.error("--prewarm-retry requires --retry-missing")
+    return asyncio.run(
+        run_booking(
+            retry_missing=args.retry_missing,
+            prewarm_retry=args.prewarm_retry,
+        )
+    )
 
 
 if __name__ == "__main__":

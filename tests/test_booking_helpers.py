@@ -21,6 +21,7 @@ from book_badminton import (
     build_preferred_starting_from_display_label,
     build_slot_priority,
     compute_target_date_after_next_local_midnight,
+    next_retry_release_at,
     compute_target_date,
     build_available_spaces_button_pattern,
     build_slot_card_pattern,
@@ -790,6 +791,30 @@ def test_should_use_midnight_prewarm_is_disabled_by_target_date_override():
         timezone_name="Europe/London",
         target_date_override="2026-06-01",
         now=datetime.fromisoformat("2026-05-24T22:59:30+00:00"),
+    )
+
+
+def test_next_retry_release_at_detects_morning_and_afternoon_boundaries():
+    morning = next_retry_release_at(
+        timezone_name="Europe/London",
+        now=datetime.fromisoformat("2026-11-17T07:59:30+00:00"),
+    )
+    afternoon = next_retry_release_at(
+        timezone_name="Europe/London",
+        now=datetime.fromisoformat("2026-08-17T14:59:30+00:00"),
+    )
+
+    assert morning == datetime.fromisoformat("2026-11-17T08:00:00+00:00")
+    assert afternoon == datetime.fromisoformat("2026-08-17T16:00:00+01:00")
+
+
+def test_next_retry_release_at_ignores_runs_outside_prewarm_window():
+    assert (
+        next_retry_release_at(
+            timezone_name="Europe/London",
+            now=datetime.fromisoformat("2026-11-17T07:55:00+00:00"),
+        )
+        is None
     )
 
 
@@ -3582,3 +3607,7 @@ def test_retry_missing_command_line_flag_is_opt_in():
 
     assert not parser.parse_args([]).retry_missing
     assert parser.parse_args(["--retry-missing"]).retry_missing
+    assert not parser.parse_args(["--retry-missing"]).prewarm_retry
+    assert parser.parse_args(
+        ["--retry-missing", "--prewarm-retry"]
+    ).prewarm_retry

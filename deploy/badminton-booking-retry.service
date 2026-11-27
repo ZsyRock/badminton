@@ -9,6 +9,6 @@ User=<YOUR_USERNAME>
 WorkingDirectory=/home/<YOUR_USERNAME>/badminton
 Environment=PYTHONUNBUFFERED=1
 Environment=HOME=/home/<YOUR_USERNAME>
-ExecStart=/home/<YOUR_USERNAME>/badminton/.venv/bin/python /home/<YOUR_USERNAME>/badminton/book_badminton.py --retry-missing
+ExecStart=/home/<YOUR_USERNAME>/badminton/.venv/bin/python /home/<YOUR_USERNAME>/badminton/book_badminton.py --retry-missing --prewarm-retry
 TimeoutStartSec=10min
 NoNewPrivileges=true

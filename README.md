@@ -322,7 +322,7 @@ Add:
 ```cron
 CRON_TZ=Europe/London
 59 23 * * * /usr/bin/flock -n /tmp/badminton-booking.lock /bin/bash -lc 'sleep 30; cd /home/<YOUR_USERNAME>/badminton && /home/<YOUR_USERNAME>/badminton/.venv/bin/python -u /home/<YOUR_USERNAME>/badminton/book_badminton.py >> /home/<YOUR_USERNAME>/badminton/logs/cron-run.log 2>&1'
-0 8,16 * * * /usr/bin/flock -n /tmp/badminton-booking.lock /bin/bash -lc 'cd /home/<YOUR_USERNAME>/badminton && /home/<YOUR_USERNAME>/badminton/.venv/bin/python -u /home/<YOUR_USERNAME>/badminton/book_badminton.py --retry-missing >> /home/<YOUR_USERNAME>/badminton/logs/cron-run.log 2>&1'
+59 7,15 * * * /usr/bin/flock -n /tmp/badminton-booking.lock /bin/bash -lc 'sleep 30; cd /home/<YOUR_USERNAME>/badminton && /home/<YOUR_USERNAME>/badminton/.venv/bin/python -u /home/<YOUR_USERNAME>/badminton/book_badminton.py --retry-missing --prewarm-retry >> /home/<YOUR_USERNAME>/badminton/logs/cron-run.log 2>&1'
 5 0 * * * /usr/bin/flock -n /tmp/badminton-live-booking.lock /bin/bash -lc 'cd /home/<YOUR_USERNAME>/badminton && /home/<YOUR_USERNAME>/badminton/.venv/bin/python -u /home/<YOUR_USERNAME>/badminton/booking_live.py >> /home/<YOUR_USERNAME>/badminton/logs/live-booking.log 2>&1'
 55 7,13,15,23 * * * /usr/bin/flock -n /tmp/badminton-live-booking.lock /bin/bash -lc 'cd /home/<YOUR_USERNAME>/badminton && /home/<YOUR_USERNAME>/badminton/.venv/bin/python -u /home/<YOUR_USERNAME>/badminton/booking_live.py >> /home/<YOUR_USERNAME>/badminton/logs/live-booking.log 2>&1'
 0 14 * * * /usr/bin/flock -n /tmp/badminton-booking-report.lock /bin/bash -lc 'cd /home/<YOUR_USERNAME>/badminton && /home/<YOUR_USERNAME>/badminton/.venv/bin/python -u /home/<YOUR_USERNAME>/badminton/booking_daily_report.py >> /home/<YOUR_USERNAME>/badminton/logs/booking-report.log 2>&1'
@@ -330,9 +330,11 @@ CRON_TZ=Europe/London
 ```
 
 This starts every day at `23:59:30` London time, prewarms all enabled account sessions,
-and submits the first searches at midnight. At `08:00` and `16:00`, the retry
-command reads durable confirmations from the local booking logs, skips successful
-account slots, and opens browsers only for account slots still missing a booking.
+and submits the first searches at midnight. At `07:59:30` and `15:59:30`, the
+retry command reads durable confirmations from the local booking logs, skips
+successful account slots, logs in only the missing accounts, preloads their target
+Court pages, and refreshes at exactly `08:00` or `16:00`. If preloading is not
+available, the established search flow remains the automatic fallback.
 The read-only live-verification job refreshes every account's complete `My bookings`
 list at `00:05`, `07:55`, `13:55`, `15:55`, and `23:55`. The post-midnight check
 updates the dashboard after the new booking wave, the pre-wave checks detect owner
