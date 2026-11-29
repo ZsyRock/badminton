@@ -84,6 +84,17 @@ TARGET_BOOKING_TIMES = (
     "20:00",
     "21:00",
 )
+# The normal plan is centred on 15:00–21:00, but an account owner may opt into
+# another whole-hour session through the control page.
+BOOKING_TIME_PATTERN = re.compile(r"^(?:[01]\d|2[0-3]):00$")
+
+
+def is_supported_booking_time(value: str) -> bool:
+    """Return whether *value* is a valid whole-hour calendar start time."""
+
+    return bool(BOOKING_TIME_PATTERN.fullmatch(value.strip()))
+
+
 ALL_BOOKING_WEEKDAYS = tuple(range(7))
 WEEKDAY_ENV_SUFFIXES = ("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN")
 ACCOUNT_PRIMARY_TIMES = {
@@ -750,10 +761,9 @@ def build_account_config(
     if not normalized_password:
         raise ValueError(f"{label} password is required in .env")
     normalized_primary_time = primary_time or get_account_primary_time(key)
-    if normalized_primary_time not in TARGET_BOOKING_TIMES:
+    if not is_supported_booking_time(normalized_primary_time):
         raise ValueError(
-            f"{label} primary booking time must be one of "
-            f"{', '.join(TARGET_BOOKING_TIMES)}"
+            f"{label} primary booking time must be a whole-hour value such as 14:00"
         )
     normalized_weekdays = tuple(booking_weekdays)
     if len(set(normalized_weekdays)) != len(normalized_weekdays) or any(
@@ -764,7 +774,7 @@ def build_account_config(
     if len(set(normalized_time_priority)) != len(normalized_time_priority):
         raise ValueError(f"{label} booking time priority must not contain duplicates")
     invalid_times = [
-        value for value in normalized_time_priority if value not in TARGET_BOOKING_TIMES
+        value for value in normalized_time_priority if not is_supported_booking_time(value)
     ]
     if invalid_times:
         raise ValueError(
@@ -786,7 +796,7 @@ def build_account_config(
         if len(set(priority)) != len(priority):
             raise ValueError(f"{label} weekday time priority contains duplicates")
         invalid_weekday_times = [
-            value for value in priority if value not in TARGET_BOOKING_TIMES
+            value for value in priority if not is_supported_booking_time(value)
         ]
         if invalid_weekday_times:
             raise ValueError(
@@ -826,7 +836,7 @@ def load_config() -> AppConfig:
             if value
         )
         invalid_fallback_times = [
-            value for value in fallback_times if value not in TARGET_BOOKING_TIMES
+            value for value in fallback_times if not is_supported_booking_time(value)
         ]
         if invalid_fallback_times:
             raise ValueError(

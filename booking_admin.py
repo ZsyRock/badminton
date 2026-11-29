@@ -40,6 +40,7 @@ from book_badminton import (
     WEEKDAY_ENV_SUFFIXES,
     build_default_time_priority,
     compute_target_date_after_next_local_midnight,
+    is_supported_booking_time,
     login,
 )
 from booking_accounts import (
@@ -154,7 +155,7 @@ def build_next_booking_preference_forecast(
         if target_date.weekday() not in weekdays:
             continue
         primary = values.get(slot.primary_time_name, "").strip()
-        if primary not in TARGET_BOOKING_TIMES:
+        if not is_supported_booking_time(primary):
             primary = slot.default_primary_time
         priority = parse_time_order(
             values.get(slot.time_priority_name),
@@ -258,7 +259,7 @@ def parse_time_order(
     parsed = tuple(item.strip() for item in value.split(",") if item.strip())
     if len(set(parsed)) != len(parsed):
         return tuple(default)
-    if any(item not in TARGET_BOOKING_TIMES for item in parsed):
+    if any(not is_supported_booking_time(item) for item in parsed):
         return tuple(default)
     return parsed
 
@@ -589,6 +590,7 @@ def _render_draggable_list(
     checkable: bool = False,
     checked_values: Sequence[str] = (),
     checkbox_name: str = "fallback_enabled",
+    removable: bool = False,
 ) -> str:
     items: list[str] = []
     for value in values:
@@ -600,9 +602,14 @@ def _render_draggable_list(
             else ""
         )
         label = f"Court {escaped}" if value.isdigit() else escaped
+        remove_button = (
+            '<button class="remove-slot" type="button" aria-label="Remove preferred slot">×</button>'
+            if removable
+            else ""
+        )
         items.append(
             f'<li draggable="true" data-value="{escaped}"><span class="handle">⋮⋮</span>'
-            f"{checkbox}<span>{label}</span></li>"
+            f"{checkbox}<span>{label}</span>{remove_button}</li>"
         )
     return (
         f'<ul class="sortable" id="{html.escape(list_id)}">{"".join(items)}</ul>'
@@ -622,6 +629,11 @@ def render_page(
 ) -> str:
     action_prefix = html.escape(base_path.rstrip("/"))
     official_booking_url = html.escape(OFFICIAL_BOOKING_URL, quote=True)
+    preferred_slot_options = "".join(
+        f'<option value="{hour:02d}:00"{ " selected" if hour == 14 else ""}>'
+        f"{hour:02d}:00</option>"
+        for hour in range(6, 23)
+    )
     fallback_times = parse_time_order(
         values.get("BOOKING_FALLBACK_TIMES"),
         FALLBACK_TIMES,
@@ -643,7 +655,7 @@ def render_page(
         enabled = account_is_enabled(slot, values)
         username = values.get(slot.username_name, "").strip()
         primary = values.get(slot.primary_time_name, "").strip()
-        if primary not in TARGET_BOOKING_TIMES:
+        if not is_supported_booking_time(primary):
             primary = slot.default_primary_time
         courts = parse_court_order(
             values.get(slot.court_order_name),
@@ -723,9 +735,7 @@ def render_page(
         weekday_rule_rows: list[str] = []
         for day in ALL_BOOKING_WEEKDAYS:
             day_priority = weekday_priorities[day]
-            time_display_order = tuple(day_priority) + tuple(
-                time for time in TARGET_BOOKING_TIMES if time not in day_priority
-            )
+            time_display_order = tuple(day_priority)
             inactive_class = " inactive" if day not in weekdays else ""
             weekday_rule_rows.append(
                 f"""
@@ -736,7 +746,11 @@ def render_page(
                   </label>
                   <div class="weekday-priority">
                     <span class="hint">Preferred slots · tick to enable; drag to reorder</span>
-                    {_render_draggable_list(list_id=f'times-{slot.key}-{day}', values=time_display_order, hidden_name=f'times_{slot.key}_{day}', checkable=True, checked_values=day_priority, checkbox_name=f'times_enabled_{slot.key}_{day}')}
+                    {_render_draggable_list(list_id=f'times-{slot.key}-{day}', values=time_display_order, hidden_name=f'times_{slot.key}_{day}', checkable=True, checked_values=day_priority, checkbox_name=f'times_enabled_{slot.key}_{day}', removable=True)}
+                    <div class="slot-add-control">
+                      <select class="preferred-slot-select" aria-label="Preferred slot time">{preferred_slot_options}</select>
+                      <button type="button" class="add-preferred-slot">Add preferred slot</button>
+                    </div>
                   </div>
                 </div>
                 """
@@ -830,7 +844,7 @@ def render_page(
     button {{ border:0; border-radius:9px; padding:10px 14px; background:var(--blue); color:white; font-weight:750; cursor:pointer; }} button:hover {{ filter:brightness(.94); }} button:disabled {{ cursor:wait; opacity:.7; }} button.danger {{ background:white; color:var(--red); border:1px solid #f2b8b5; }}
     .login-form {{ display:grid; gap:11px; margin-top:16px; }} .rules {{ display:grid; gap:12px; }} .rule-card {{ display:block; padding:0; box-shadow:none; overflow:hidden; }} .rule-card small {{ display:block; }} .account-rule-details>summary {{ list-style:none; }} .account-rule-details>summary::-webkit-details-marker {{ display:none; }} .rule-summary {{ display:flex; align-items:center; justify-content:space-between; gap:18px; padding:17px 18px; cursor:pointer; user-select:none; }} .rule-summary:hover {{ background:#f8fafc; }} .expand-label {{ display:flex; align-items:center; gap:9px; color:#475569; font-weight:700; }} .chevron {{ display:inline-block; font-size:20px; line-height:1; transition:transform .15s ease; }} .account-rule-details[open] .chevron {{ transform:rotate(180deg); }} .rule-content {{ padding:0 18px 18px; border-top:1px solid var(--line); }} .rule-help {{ margin:13px 0 0; }}
     .rule-footer {{ display:flex; align-items:end; justify-content:space-between; gap:18px; }} .weekday-rules {{ display:grid; gap:8px; margin-top:14px; }} .weekday-rule-row {{ display:grid; grid-template-columns:76px minmax(0,1fr); gap:12px; align-items:center; padding:10px 12px; border:1px solid var(--line); border-radius:11px; background:#fff; transition:background .15s,color .15s; }} .weekday-rule-row.inactive {{ background:#edf1f4; color:#687789; }} .weekday-toggle {{ display:flex; align-items:center; gap:8px; }} .weekday-toggle input {{ width:auto; }} .weekday-priority {{ min-width:0; }} .rule-footer {{ margin-top:15px; }} .rule-footer label {{ min-width:0; }} .rule-footer .save {{ flex:0 0 auto; }}
-    .sortable {{ display:flex; flex-wrap:wrap; gap:8px; list-style:none; margin:4px 0 0; padding:0; }} .sortable li {{ display:flex; align-items:center; gap:7px; border:1px solid #cbd5e1; border-radius:9px; background:var(--soft); padding:8px 10px; cursor:grab; user-select:none; }} .sortable li.dragging {{ opacity:.35; }} .sortable input {{ width:auto; }} .handle {{ color:#8291a3; letter-spacing:-4px; margin-right:3px; }}
+    .sortable {{ display:flex; flex-wrap:wrap; gap:8px; list-style:none; margin:4px 0 0; padding:0; }} .sortable li {{ display:flex; align-items:center; gap:7px; border:1px solid #cbd5e1; border-radius:9px; background:var(--soft); padding:8px 10px; cursor:grab; user-select:none; }} .sortable li.dragging {{ opacity:.35; }} .sortable input {{ width:auto; }} .handle {{ color:#8291a3; letter-spacing:-4px; margin-right:3px; }} .remove-slot {{ display:inline-grid; place-items:center; width:20px; height:20px; padding:0; border-radius:50%; background:#e2e8f0; color:#475569; font-size:17px; line-height:1; }} .remove-slot:hover {{ background:#fecaca; color:#991b1b; }} .slot-add-control {{ display:flex; align-items:center; gap:8px; margin-top:8px; }} .slot-add-control select {{ width:112px; padding:6px 8px; }} .slot-add-control button {{ padding:7px 10px; font-size:13px; }}
     .flash {{ background:#ecfdf3; color:#166534; border:1px solid #bbf7d0; padding:12px 15px; border-radius:12px; margin-bottom:18px; }} .flash.error {{ background:#fff1f0; color:#9f1c13; border-color:#f3b7b2; }} .save {{ margin-top:18px; min-width:180px; }}
     .notice {{ margin:16px 0 20px; padding:16px 18px; background:white; border:1px solid var(--line); border-radius:14px; }} .notice p {{ margin:0; }} .notice .urgent {{ margin-top:10px; padding:10px 12px; border-radius:9px; background:#fff2cc; color:#7a4b00; }}
     .schedule-table {{ overflow:hidden; margin-bottom:20px; }} .schedule-table table {{ width:100%; min-width:0 !important; table-layout:fixed; font-size:clamp(10px,1.25vw,14px) !important; }} .schedule-table .booking-summary-table {{ display:grid; grid-template-columns:var(--summary-grid-columns); }} .schedule-table .booking-summary-table colgroup {{ display:none; }} .schedule-table .booking-summary-table thead,.schedule-table .booking-summary-table tbody,.schedule-table .booking-summary-table tr {{ display:contents; }} .schedule-table .booking-summary-table thead th {{ background:#d9eaf7; }} .schedule-table .booking-summary-table .forecast-row td {{ border-top:3px solid #64748b !important; }} .schedule-table th,.schedule-table td {{ display:flex !important; align-items:center !important; justify-content:center !important; text-align:center !important; vertical-align:middle !important; padding:6px 3px !important; overflow-wrap:anywhere; }} .schedule-table .date-column {{ width:auto !important; max-width:none !important; min-width:0 !important; white-space:nowrap !important; }} .schedule-table .coming-column {{ flex-direction:column; white-space:normal !important; font-size:inherit !important; }} .schedule-table .slot-column {{ width:auto !important; min-width:0 !important; }} .schedule-table .gap-column {{ width:auto !important; min-width:0 !important; padding:1px 0 !important; font-size:7px !important; line-height:1 !important; overflow-wrap:normal; }} .schedule-table th.gap-column {{ font-size:clamp(9px,.9vw,11px) !important; font-weight:700; }}
@@ -863,6 +877,32 @@ def render_page(
       list.insertBefore(dragged, event.clientX < box.left + box.width / 2 ? target : target.nextSibling);
     }});
     function sync(node) {{ node.nextElementSibling.value = [...node.querySelectorAll('li')].map(item => item.dataset.value).join(','); }}
+  }});
+  function syncSortable(list) {{
+    list.nextElementSibling.value = [...list.querySelectorAll('li')].map(item => item.dataset.value).join(',');
+  }}
+  document.querySelectorAll('.sortable').forEach(list => list.addEventListener('click', event => {{
+    const remove = event.target.closest('.remove-slot');
+    if (!remove) return;
+    event.preventDefault();
+    remove.closest('li').remove();
+    syncSortable(list);
+  }}));
+  document.querySelectorAll('.slot-add-control').forEach(control => {{
+    control.querySelector('.add-preferred-slot').addEventListener('click', () => {{
+      const timeSelect = control.querySelector('.preferred-slot-select');
+      const value = timeSelect.value;
+      const priority = control.parentElement.querySelector('ul.sortable');
+      if (!priority) return;
+      if ([...priority.querySelectorAll('li')].some(item => item.dataset.value === value)) return;
+      const item = document.createElement('li');
+      item.draggable = true; item.dataset.value = value;
+      const handle = document.createElement('span'); handle.className = 'handle'; handle.textContent = '⋮⋮';
+      const enabled = document.createElement('input'); enabled.type = 'checkbox'; enabled.name = priority.id.replace(/^times-/, 'times_enabled_').replace('-', '_'); enabled.value = value; enabled.checked = true;
+      const label = document.createElement('span'); label.textContent = value;
+      const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'remove-slot'; remove.setAttribute('aria-label', 'Remove preferred slot'); remove.textContent = '×';
+      item.append(handle, enabled, label, remove); priority.append(item); syncSortable(priority);
+    }});
   }});
   document.querySelectorAll('.weekday-toggle input[type="checkbox"]').forEach(input => {{
     const update = () => input.closest('[data-weekday-row]').classList.toggle('inactive', !input.checked);
@@ -1344,11 +1384,15 @@ class BookingAdminHandler(BaseHTTPRequestHandler):
 
         weekday_priorities: list[tuple[str, ...]] = []
         for day in ALL_BOOKING_WEEKDAYS:
-            raw_time_order = parse_time_order(
-                form.get(f"times_{slot.key}_{day}", [""])[0],
-                (),
+            raw_time_value = form.get(f"times_{slot.key}_{day}", [""])[0]
+            raw_time_order = tuple(
+                value.strip()
+                for value in raw_time_value.split(",")
+                if value.strip()
             )
-            if set(raw_time_order) != set(TARGET_BOOKING_TIMES):
+            if len(set(raw_time_order)) != len(raw_time_order) or any(
+                not is_supported_booking_time(value) for value in raw_time_order
+            ):
                 raise ValueError(
                     f"Invalid {WEEKDAY_ENV_SUFFIXES[day]} slot order for "
                     f"{slot.display_name}"
@@ -1356,7 +1400,9 @@ class BookingAdminHandler(BaseHTTPRequestHandler):
             enabled_times = set(
                 form.get(f"times_enabled_{slot.key}_{day}", [])
             )
-            if any(time not in TARGET_BOOKING_TIMES for time in enabled_times):
+            if any(
+                not is_supported_booking_time(time) for time in enabled_times
+            ) or not enabled_times.issubset(raw_time_order):
                 raise ValueError(
                     f"Invalid enabled slot for {slot.display_name}"
                 )
