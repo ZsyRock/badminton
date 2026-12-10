@@ -14,6 +14,7 @@ daily_report_state.json
 live_booking_state.json
 .retired_booking_accounts.json
 .booking_date_optouts.json
+.login_rejections.json
 .booking_admin_token
 .booking_admin_password
 run_debug.txt

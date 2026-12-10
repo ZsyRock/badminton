@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import signal
 import tempfile
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -56,11 +57,18 @@ VERIFIED = "verified"
 UNAVAILABLE = "unavailable"
 BOOKINGS_PATH = "account/bookings"
 DATE_PATTERN = re.compile(
-    r"(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)\s+"
-    r"(\d{1,2})(?:st|nd|rd|th)\s+([A-Za-z]+)\s+(\d{4})\s+"
-    r"(\d{2}:\d{2})",
+    r"(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*\.?,?\s+)?"
+    r"(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,})\.?,?\s+(\d{4}),?\s+(?:at\s+)?"
+    r"(\d{1,2}[:.]\d{2})\s*([AaPp]\.?[Mm]\.?)?",
     re.IGNORECASE,
 )
+NO_UPCOMING_BOOKINGS_TEXT = "you have no upcoming bookings"
+# A run that stalls must not hold the cron lock: kill it after this long.
+LIVE_RUN_HARD_LIMIT_SECONDS = 15 * 60
+
+
+class LiveBookingReadError(RuntimeError):
+    """My bookings could not be read reliably; never treat that as "no bookings"."""
 COURT_PATTERN = re.compile(r"\bJubilee Court\s+(\d+)\b", re.IGNORECASE)
 
 
@@ -89,6 +97,50 @@ class ReconciledBookings:
     verified_at: datetime | None
 
 
+def _parse_booking_day(day: str, month: str, year: str) -> date | None:
+    for month_format in ("%B", "%b"):
+        candidate = month if month_format == "%B" else month[:3]
+        try:
+            return datetime.strptime(f"{day} {candidate} {year}", f"%d {month_format} %Y").date()
+        except ValueError:
+            continue
+    return None
+
+
+def _normalize_start_time(raw_time: str, meridiem: str | None) -> str | None:
+    hour_text, minute_text = re.split(r"[:.]", raw_time)
+    hour, minute = int(hour_text), int(minute_text)
+    if meridiem:
+        is_pm = meridiem.lower().startswith("p")
+        if not 1 <= hour <= 12:
+            return None
+        hour = (hour % 12) + (12 if is_pm else 0)
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return None
+    return f"{hour:02d}:{minute:02d}"
+
+
+def my_bookings_read_problem(
+    *,
+    reported_total: int | None,
+    empty_message_shown: bool,
+    card_count: int,
+    unreadable_badminton_cards: int,
+) -> str | None:
+    """Why a My bookings read cannot be trusted, or None when it is consistent."""
+
+    if unreadable_badminton_cards:
+        return f"{unreadable_badminton_cards} badminton booking card(s) could not be parsed"
+    if reported_total is not None and reported_total != card_count:
+        return (
+            f"the page reports {reported_total} upcoming booking(s) but "
+            f"{card_count} booking card(s) were found"
+        )
+    if reported_total is None and card_count == 0 and not empty_message_shown:
+        return "neither booking cards nor the 'no upcoming bookings' message were found"
+    return None
+
+
 def parse_live_booking(
     *,
     account_label: str,
@@ -97,17 +149,17 @@ def parse_live_booking(
     date_text: str,
     location_text: str,
 ) -> ConfirmedBooking | None:
-    if activity_name.strip().casefold() != "badminton":
+    if " ".join(activity_name.split()).casefold() != "badminton":
         return None
     date_match = DATE_PATTERN.search(" ".join(date_text.split()))
     court_match = COURT_PATTERN.search(" ".join(location_text.split()))
     if date_match is None or court_match is None:
         return None
-    day, month, year, start_time = date_match.groups()
-    booking_date = datetime.strptime(
-        f"{day} {month} {year}",
-        "%d %B %Y",
-    ).date()
+    day, month, year, raw_time, meridiem = date_match.groups()
+    booking_date = _parse_booking_day(day, month, year)
+    start_time = _normalize_start_time(raw_time, meridiem)
+    if booking_date is None or start_time is None:
+        return None
     court_number = int(court_match.group(1))
     if court_number not in {1, 2, 3, 4}:
         return None
@@ -131,19 +183,42 @@ async def read_upcoming_bookings(
     await page.goto(bookings_url, wait_until="networkidle")
     await check_for_access_blockers(page, config, logger)
     await check_for_authentication_failure(page)
-    await page.get_by_text("Upcoming bookings", exact=True).wait_for(
-        state="visible",
-        timeout=20_000,
-    )
-    cards = page.locator(".future-activities-list .activity")
+    await (
+        page.get_by_text(re.compile(r"^\s*upcoming\s+bookings\s*$", re.IGNORECASE))
+        .or_(page.locator(".future-activities-list"))
+        .first
+    ).wait_for(state="visible", timeout=20_000)
+    # The list can render a moment after its heading; re-read briefly until the
+    # page agrees with itself, and refuse to report anything otherwise.
+    problem = "not read yet"
     bookings: list[ConfirmedBooking] = []
-    for index in range(await cards.count()):
+    for _ in range(10):
+        bookings, problem = await _read_my_bookings_once(page, account)
+        if problem is None:
+            return _latest_per_account_and_date(bookings)
+        await page.wait_for_timeout(500)
+    raise LiveBookingReadError(f"My bookings for {account.label} is unreliable: {problem}")
+
+
+async def _read_my_bookings_once(page, account: BookingAccountConfig):
+    cards = page.locator(".future-activities-list .activity")
+    card_count = await cards.count()
+    bookings: list[ConfirmedBooking] = []
+    unreadable_badminton_cards = 0
+    for index in range(card_count):
         card = cards.nth(index)
         try:
-            activity_name = await card.locator("h2").first.inner_text()
-            date_text = await card.locator(".activity-date").inner_text()
-            location_text = await card.locator(".activity-location").inner_text()
+            activity_name = await card.locator("h2").first.inner_text(timeout=2_000)
         except PlaywrightError:
+            unreadable_badminton_cards += 1
+            continue
+        if " ".join(activity_name.split()).casefold() != "badminton":
+            continue
+        try:
+            date_text = await card.locator(".activity-date").inner_text(timeout=2_000)
+            location_text = await card.locator(".activity-location").inner_text(timeout=2_000)
+        except PlaywrightError:
+            unreadable_badminton_cards += 1
             continue
         booking = parse_live_booking(
             account_label=account.label,
@@ -152,9 +227,30 @@ async def read_upcoming_bookings(
             date_text=date_text,
             location_text=location_text,
         )
-        if booking is not None:
+        if booking is None:
+            unreadable_badminton_cards += 1
+        else:
             bookings.append(booking)
-    return _latest_per_account_and_date(bookings)
+    reported_total: int | None = None
+    count_locator = page.locator(".future-activities-count")
+    if await count_locator.count():
+        try:
+            reported_total = int(
+                re.sub(r"\D", "", await count_locator.first.inner_text(timeout=2_000)) or "-1"
+            )
+        except (PlaywrightError, ValueError):
+            reported_total = -1
+    try:
+        body_text = await page.locator("body").inner_text(timeout=2_000)
+    except PlaywrightError:
+        body_text = ""
+    problem = my_bookings_read_problem(
+        reported_total=reported_total,
+        empty_message_shown=NO_UPCOMING_BOOKINGS_TEXT in " ".join(body_text.split()).lower(),
+        card_count=card_count,
+        unreadable_badminton_cards=unreadable_badminton_cards,
+    )
+    return bookings, problem
 
 
 async def _verify_one_account(
@@ -805,8 +901,19 @@ def build_argument_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _hard_exit_after_limit(signum, frame) -> None:  # noqa: ARG001 - signal API
+    logging.getLogger("booking_live").error(
+        "Live booking verification exceeded %ss; exiting so the cron lock is released.",
+        LIVE_RUN_HARD_LIMIT_SECONDS,
+    )
+    logging.shutdown()
+    os._exit(124)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_argument_parser().parse_args(argv)
+    signal.signal(signal.SIGALRM, _hard_exit_after_limit)
+    signal.alarm(LIVE_RUN_HARD_LIMIT_SECONDS)
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s | %(levelname)s | %(message)s",

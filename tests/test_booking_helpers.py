@@ -98,6 +98,9 @@ class StubLocator:
     async def inner_text(self, **_kwargs):
         return self.text
 
+    async def evaluate(self, *_args, **_kwargs):
+        return self.text
+
 
 class StubPage:
     def __init__(self, locators=None, url="https://example.test/book/basket"):
@@ -3611,3 +3614,150 @@ def test_retry_missing_command_line_flag_is_opt_in():
     assert parser.parse_args(
         ["--retry-missing", "--prewarm-retry"]
     ).prewarm_retry
+
+
+def test_login_button_name_matches_old_and_new_site_labels():
+    assert book_badminton.login_button_name_matches("Login")
+    assert book_badminton.login_button_name_matches("Log In")
+    assert book_badminton.login_button_name_matches("log in")
+    assert book_badminton.login_button_name_matches("Log-in")
+    assert book_badminton.login_button_name_matches("Sign in")
+    assert not book_badminton.login_button_name_matches("Microsoft Account")
+    assert not book_badminton.login_button_name_matches("Log in to continue")
+    assert not book_badminton.login_button_name_matches("Create an account")
+
+
+def test_nonzero_prices_in_text_only_flags_paid_amounts():
+    redesigned = (
+        "Book Now Book Badminton for £0.00 at Southampton Sport - Jubilee Court 1 "
+        "on Thu, December 17, 2026"
+    )
+    assert book_badminton.nonzero_prices_in_text(redesigned) == []
+    assert book_badminton.nonzero_prices_in_text("Book Now") == []
+    assert book_badminton.nonzero_prices_in_text("Book Badminton for £6.50 at") == ["6.50"]
+    assert book_badminton.nonzero_prices_in_text("£ 3") == ["3"]
+
+
+def test_try_book_slot_refuses_paid_final_button(monkeypatch):
+    config, account, logger = make_test_booking_context()
+    initial_button = StubLocator()
+    final_button = StubLocator(
+        text="Book Now Book Badminton for £6.50 at Southampton Sport - Jubilee Court 1"
+    )
+    page = StubPage()
+    closed_panels = []
+
+    async def visible_slot(*_args, **_kwargs):
+        return initial_button
+
+    async def no_access_blockers(*_args, **_kwargs):
+        return None
+
+    async def find_final(*_args, **_kwargs):
+        return final_button
+
+    async def close_panel(_page, slot, _logger):
+        closed_panels.append(slot.label)
+
+    monkeypatch.setattr(book_badminton, "get_visible_slot_button", visible_slot)
+    monkeypatch.setattr(book_badminton, "check_for_access_blockers", no_access_blockers)
+    monkeypatch.setattr(book_badminton, "find_final_book_button", find_final)
+    monkeypatch.setattr(book_badminton, "close_open_slot_panel", close_panel)
+
+    outcome = asyncio.run(
+        book_badminton.try_book_slot(
+            page,
+            "19:00",
+            1,
+            date(2026, 8, 11),
+            config,
+            account,
+            logger,
+        )
+    )
+
+    assert outcome == "unconfirmed"
+    assert final_button.click_count == 0
+    assert closed_panels == ["19:00 Jubilee Court 1"]
+
+
+def test_try_book_slot_stops_account_when_site_reports_overlapping_booking(monkeypatch):
+    config, account, logger = make_test_booking_context()
+    initial_button = StubLocator()
+    final_button = StubLocator(
+        wait_error=book_badminton.PlaywrightTimeoutError("no Book Now button")
+    )
+    page = StubPage(
+        locators={
+            "body": StubLocator(
+                text="Jubilee Court 2\n1 space available\nYou already have a booking at this time\nClose"
+            )
+        }
+    )
+    closed = []
+    recover_calls = []
+
+    async def visible_slot(*_args, **_kwargs):
+        return initial_button
+
+    async def no_access_blockers(*_args, **_kwargs):
+        return None
+
+    async def find_final(*_args, **_kwargs):
+        return final_button
+
+    async def close_panel(_page, slot, _logger):
+        closed.append(slot.label)
+
+    async def recover(*_args, **_kwargs):
+        recover_calls.append(True)
+        return None
+
+    monkeypatch.setattr(book_badminton, "get_visible_slot_button", visible_slot)
+    monkeypatch.setattr(book_badminton, "check_for_access_blockers", no_access_blockers)
+    monkeypatch.setattr(book_badminton, "find_final_book_button", find_final)
+    monkeypatch.setattr(book_badminton, "close_open_slot_panel", close_panel)
+    monkeypatch.setattr(book_badminton, "recover_basket_state_if_present", recover)
+
+    with pytest.raises(book_badminton.ExistingBookingError):
+        asyncio.run(
+            book_badminton.try_book_slot(
+                page, "15:00", 2, date(2026, 12, 17), config, account, logger
+            )
+        )
+    assert closed == ["15:00 Jubilee Court 2"]
+    assert recover_calls == []
+    assert final_button.click_count == 0
+
+
+def test_existing_booking_stops_the_account_without_a_fresh_login(monkeypatch):
+    config, account, coordinator, logger = make_retry_test_context(ACCOUNT_C_KEY)
+    browser = RetryTestBrowser()
+    login_calls = []
+
+    async def counting_login(*_args, **_kwargs):
+        login_calls.append(True)
+
+    async def no_op(*_args, **_kwargs):
+        return None
+
+    async def overlap(*_args, **_kwargs):
+        raise book_badminton.ExistingBookingError("already booked at 17:00")
+
+    async def no_screenshot(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(book_badminton, "login", counting_login)
+    monkeypatch.setattr(book_badminton, "open_booking_search", no_op)
+    monkeypatch.setattr(book_badminton, "search_badminton", no_op)
+    monkeypatch.setattr(book_badminton, "open_available_spaces", no_op)
+    monkeypatch.setattr(book_badminton, "book_best_available_slot", overlap)
+    monkeypatch.setattr(book_badminton, "save_failure_screenshot", no_screenshot)
+    monkeypatch.setattr(book_badminton, "ACCOUNT_RETRY_DELAY_SECONDS", 0)
+
+    exit_code = asyncio.run(
+        book_badminton.run_account_booking(browser, config, account, logger, coordinator)
+    )
+
+    assert exit_code == 0
+    assert login_calls == [True]

@@ -2,10 +2,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
+import json
 import logging
 import os
 import re
+import signal
 import sys
+import tempfile
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -38,6 +42,13 @@ from booking_optouts import (
 
 DEFAULT_BOOKING_URL = "https://soton.gladstonego.cloud/account"
 DEFAULT_LOGIN_PATH = "/auth/login"
+# The site relabelled its submit button from "Login" to "Log In" on 2026-12-07.
+# Accept any spelling of "log in" / "sign in" so a cosmetic relabel cannot stall
+# every booking run; the SSO button ("Microsoft Account") must not match.
+LOGIN_SUBMIT_BUTTON_NAME_PATTERN = re.compile(
+    r"^\s*(?:log|sign)\s*-?\s*in\s*$",
+    re.IGNORECASE,
+)
 DEFAULT_TIMEZONE = "Europe/London"
 BADMINTON_ACTIVITY_ID = "HIFCASBADM1"
 DIRECT_CALENDAR_TIMEOUT_MS = 15_000
@@ -45,6 +56,11 @@ PROJECT_DIR = Path(__file__).resolve().parent
 ENV_FILE = PROJECT_DIR / ".env"
 LOGS_DIR = PROJECT_DIR / "logs"
 SCREENSHOTS_DIR = PROJECT_DIR / "screenshots"
+LIVE_BOOKING_STATE_FILE = PROJECT_DIR / "live_booking_state.json"
+LOGIN_REJECTION_STATE_FILE = PROJECT_DIR / ".login_rejections.json"
+# A rejected username/password pair is not retried for this long, so a changed or
+# locked password cannot pile up failed logins across the day's scheduled runs.
+LOGIN_REJECTION_BLOCK_HOURS = 24
 BLOCKER_PATTERNS = (
     "captcha",
     "forbidden",
@@ -64,6 +80,11 @@ AUTHENTICATION_FAILURE_PATTERNS = (
     "account is locked",
 )
 MIDNIGHT_PREWARM_WINDOW_SECONDS = 120
+# A normal run takes 1-3 minutes. The soft limit cancels the run cleanly; the
+# hard limit kills the process if cleanup itself hangs, so the cron flock is
+# always released before the next scheduled run.
+RUN_TIME_LIMIT_SECONDS = 20 * 60
+HARD_EXIT_GRACE_SECONDS = 2 * 60
 RETRY_RELEASE_TIMES = ("08:00", "16:00")
 MAX_ACCOUNT_SESSION_ATTEMPTS = 3
 ACCOUNT_RETRY_DELAY_SECONDS = 2
@@ -117,6 +138,16 @@ LEASE_CREATION_ERROR_TEXT = "activity-calendar.errors.create-lease"
 OVERBOOKING_ERROR_TEXT = (
     "activity-over-booking.errors.over-booking-error-shown"
 )
+# The site used to render the raw translation key next to the message; match
+# the translated message too in case the key stops being rendered.
+LEASE_CREATION_ERROR_MESSAGE = (
+    "unable to add booking to basket. this resource may no longer be available"
+)
+OVERBOOKING_ERROR_MESSAGE = "it looks like this space may no longer be available"
+# Shown in the slot panel instead of "Book Now" when the account already has a
+# booking that overlaps this slot (ACTIVITY-SLOT.BOOKING-OVERLAPS). The site
+# does not block a different hour on the same date, so that is enforced here.
+BOOKING_OVERLAP_TEXT = "you already have a booking at this time"
 
 
 @dataclass(frozen=True)
@@ -210,6 +241,14 @@ class AccessBlockerError(RuntimeError):
 
 class AuthenticationError(RuntimeError):
     """Raised when the site explicitly rejects an account login."""
+
+
+class ExistingBookingError(RuntimeError):
+    """The site says the account already holds a booking at this time that day.
+
+    The account must keep at most one slot per date, so the run stops for it
+    instead of trying another hour or logging in again.
+    """
 
 
 class TargetDateValidationError(RuntimeError):
@@ -463,8 +502,9 @@ def build_available_spaces_button_pattern(target_date: date) -> re.Pattern[str]:
     ordinal_day = format_ordinal_day(target_date.day)
     month_name = target_date.strftime("%B")
     return re.compile(
-        rf"Badminton starts on\s*{weekday}\s*,?\s*{ordinal_day}\s+{month_name},?\s+at\s+"
-        rf"\d{{1,2}}:\d{{2}}\s+[AP]M:\s*See available spaces",
+        rf"Badminton\s+starts\s+on\s*{weekday}\s*,?\s*{ordinal_day}\s+{month_name},?\s+at\s+"
+        # 12-hour "3:00 PM" before 2026-12-07, 24-hour "15:00" since.
+        rf"\d{{1,2}}:\d{{2}}(?:\s*[AP]M)?:\s*See\s+available\s+spaces",
         re.IGNORECASE,
     )
 
@@ -508,10 +548,19 @@ def validate_calendar_target_date(
         )
 
 
+def flexible_spaces(literal: str) -> str:
+    """Regex for a literal where any run of whitespace may vary."""
+
+    return r"\s+".join(re.escape(part) for part in literal.split())
+
+
 def build_slot_button_pattern(slot: SlotPreference) -> re.Pattern[str]:
     button_time = format_time_for_button_label(slot.start_time)
+    # The site labels slots "at 3:00 PM" (older) or "at  15:00" (since 2026-12-07);
+    # match either directly so the slower card-scan fallback is not needed.
     return re.compile(
-        rf"Book now:\s*for\s+Jubilee Court {slot.court_number}\s+at\s+{re.escape(button_time)}\b",
+        rf"Book\s+now:\s*for\s+Jubilee\s+Court\s+{slot.court_number}\s+at\s+"
+        rf"(?:{flexible_spaces(button_time)}|{re.escape(slot.start_time)})\b",
         re.IGNORECASE,
     )
 
@@ -519,8 +568,8 @@ def build_slot_button_pattern(slot: SlotPreference) -> re.Pattern[str]:
 def build_slot_card_pattern(slot: SlotPreference) -> re.Pattern[str]:
     time_range = format_slot_time_range(slot.start_time)
     return re.compile(
-        rf"Jubilee Court {slot.court_number}.*{re.escape(time_range)}|"
-        rf"{re.escape(time_range)}.*Jubilee Court {slot.court_number}",
+        rf"Jubilee\s+Court\s+{slot.court_number}\b.*{flexible_spaces(time_range)}|"
+        rf"{flexible_spaces(time_range)}.*Jubilee\s+Court\s+{slot.court_number}\b",
         re.IGNORECASE | re.DOTALL,
     )
 
@@ -536,7 +585,18 @@ def slot_card_text_matches(card_text: str, slot: SlotPreference) -> bool:
 
 
 def build_final_confirmation_pattern() -> re.Pattern[str]:
-    return re.compile(r"^Book Badminton for £0\.00 at", re.IGNORECASE)
+    return re.compile(r"^\s*Book\s+Badminton\s+for\s+£\s*0\.00\s+at", re.IGNORECASE)
+
+
+# Until 2026-12-07 the slot panel's submit button was named
+# "Book Badminton for £0.00 at ...". The redesign labels it "Book Now" and moves
+# that sentence into its aria-describedby text; the element id is unchanged.
+FINAL_BOOK_BUTTON_SELECTOR = "#add-to-basket-btn, [data-qa-id='add-to-basket-btn']"
+PRICE_PATTERN = re.compile(r"£\s*(\d+(?:\.\d{1,2})?)")
+
+
+def nonzero_prices_in_text(text: str) -> list[str]:
+    return [amount for amount in PRICE_PATTERN.findall(text) if float(amount) > 0]
 
 
 def derive_login_url(booking_url: str) -> str:
@@ -700,6 +760,10 @@ def basket_item_added_detected(body_text: str) -> bool:
     return BASKET_ITEM_ADDED_TEXT in " ".join(body_text.split()).lower()
 
 
+def booking_overlap_detected(body_text: str) -> bool:
+    return BOOKING_OVERLAP_TEXT in " ".join(body_text.split()).lower()
+
+
 def basket_slot_conflict_detected(body_text: str) -> bool:
     return BASKET_SLOT_CONFLICT_TEXT in " ".join(body_text.split()).lower()
 
@@ -707,13 +771,21 @@ def basket_slot_conflict_detected(body_text: str) -> bool:
 def lease_creation_error_count(body_text: str) -> int:
     """Count the site's explicit temporary-reservation failure marker."""
 
-    return " ".join(body_text.split()).lower().count(LEASE_CREATION_ERROR_TEXT)
+    normalized = " ".join(body_text.split()).lower()
+    return max(
+        normalized.count(LEASE_CREATION_ERROR_TEXT),
+        normalized.count(LEASE_CREATION_ERROR_MESSAGE),
+    )
 
 
 def overbooking_error_count(body_text: str) -> int:
     """Count the site's explicit final overbooking-rejection marker."""
 
-    return " ".join(body_text.split()).lower().count(OVERBOOKING_ERROR_TEXT)
+    normalized = " ".join(body_text.split()).lower()
+    return max(
+        normalized.count(OVERBOOKING_ERROR_TEXT),
+        normalized.count(OVERBOOKING_ERROR_MESSAGE),
+    )
 
 
 def basket_contains_expected_slot(
@@ -1008,6 +1080,111 @@ async def check_for_authentication_failure(page: Page) -> None:
             )
 
 
+def credential_fingerprint(username: str, password: str) -> str:
+    return hashlib.sha256(
+        f"{username.strip().casefold()}\0{password}".encode("utf-8")
+    ).hexdigest()
+
+
+def _login_rejection_path(path: Path | None) -> Path:
+    return path or LOGIN_REJECTION_STATE_FILE
+
+
+def load_login_rejections(path: Path | None = None) -> dict[str, datetime]:
+    state_path = _login_rejection_path(path)
+    try:
+        payload = json.loads(state_path.read_text(encoding="utf-8"))
+        raw_rejections = payload["rejections"]
+        parsed = {
+            str(fingerprint): datetime.fromisoformat(str(rejected_at))
+            for fingerprint, rejected_at in raw_rejections.items()
+        }
+        return {
+            fingerprint: rejected_at
+            for fingerprint, rejected_at in parsed.items()
+            if rejected_at.tzinfo is not None
+        }
+    except FileNotFoundError:
+        return {}
+    except (OSError, KeyError, TypeError, AttributeError, ValueError):
+        return {}
+
+
+def save_login_rejections(
+    rejections: dict[str, datetime],
+    path: Path | None = None,
+) -> None:
+    state_path = _login_rejection_path(path)
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary_name = tempfile.mkstemp(
+        prefix=f".{state_path.name}.",
+        dir=state_path.parent,
+        text=True,
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(
+                {
+                    "rejections": {
+                        fingerprint: rejected_at.isoformat()
+                        for fingerprint, rejected_at in sorted(rejections.items())
+                    }
+                },
+                stream,
+                indent=2,
+            )
+            stream.write("\n")
+        os.chmod(temporary_name, 0o600)
+        os.replace(temporary_name, state_path)
+    finally:
+        if os.path.exists(temporary_name):
+            os.unlink(temporary_name)
+
+
+def login_rejection_blocked_until(
+    account: BookingAccountConfig,
+    *,
+    path: Path | None = None,
+    now: datetime | None = None,
+) -> datetime | None:
+    rejected_at = load_login_rejections(path).get(
+        credential_fingerprint(account.username, account.password)
+    )
+    if rejected_at is None:
+        return None
+    blocked_until = rejected_at + timedelta(hours=LOGIN_REJECTION_BLOCK_HOURS)
+    current = now or datetime.now(timezone.utc)
+    return blocked_until if current < blocked_until else None
+
+
+def record_login_rejection(
+    account: BookingAccountConfig,
+    *,
+    path: Path | None = None,
+    now: datetime | None = None,
+) -> None:
+    current = now or datetime.now(timezone.utc)
+    cutoff = current - timedelta(hours=LOGIN_REJECTION_BLOCK_HOURS)
+    rejections = {
+        fingerprint: rejected_at
+        for fingerprint, rejected_at in load_login_rejections(path).items()
+        if rejected_at > cutoff
+    }
+    rejections[credential_fingerprint(account.username, account.password)] = current
+    save_login_rejections(rejections, path)
+
+
+def clear_login_rejection(
+    account: BookingAccountConfig,
+    *,
+    path: Path | None = None,
+) -> None:
+    rejections = load_login_rejections(path)
+    fingerprint = credential_fingerprint(account.username, account.password)
+    if rejections.pop(fingerprint, None) is not None:
+        save_login_rejections(rejections, path)
+
+
 async def is_visible(locator: Locator) -> bool:
     if not await locator.count():
         return False
@@ -1031,7 +1208,14 @@ async def get_locator_name(locator: Locator) -> str:
 
 
 def get_activity_textbox(page: Page) -> Locator:
-    return page.get_by_role("textbox", name="What are you looking to do")
+    # Since 2026-12-07 the activity field is a combobox (input#activityIds)
+    # rather than a plain textbox; accept either role.
+    name = re.compile(r"what are you looking to do", re.IGNORECASE)
+    return (
+        page.get_by_role("combobox", name=name)
+        .or_(page.get_by_role("textbox", name=name))
+        .first
+    )
 
 
 def get_date_input(page: Page) -> Locator:
@@ -1041,11 +1225,43 @@ def get_date_input(page: Page) -> Locator:
 
 
 def get_make_booking_button(page: Page) -> Locator:
-    return page.get_by_role("button", name="Make a booking", exact=True)
+    return page.get_by_role(
+        "button", name=re.compile(r"^\s*make\s+a\s+booking\s*$", re.IGNORECASE)
+    ).first
 
 
 def get_book_nav_locator(page: Page) -> Locator:
     return page.get_by_role("link", name=re.compile(r"^book$", re.IGNORECASE)).first
+
+
+def login_button_name_matches(name: str) -> bool:
+    return bool(LOGIN_SUBMIT_BUTTON_NAME_PATTERN.match(name))
+
+
+def get_login_email_input(page: Page) -> Locator:
+    return (
+        page.get_by_placeholder(re.compile(r"enter\s+your\s+email", re.IGNORECASE))
+        .or_(page.locator("input[type='email'], input[name='email']"))
+        .first
+    )
+
+
+def get_login_password_input(page: Page) -> Locator:
+    return (
+        page.get_by_placeholder(re.compile(r"enter\s+your\s+password", re.IGNORECASE))
+        .or_(page.locator("input[type='password']"))
+        .first
+    )
+
+
+def get_login_submit_button(page: Page) -> Locator:
+    # Prefer the visible "Log In" label; fall back to the submit button of the
+    # form that holds the password field if the label changes again.
+    named_button = page.get_by_role("button", name=LOGIN_SUBMIT_BUTTON_NAME_PATTERN)
+    password_form_submit = page.locator(
+        "form:has(input[type='password']) button[type='submit']"
+    )
+    return named_button.or_(password_form_submit).first
 
 
 async def wait_for_booking_entrypoint(
@@ -1090,6 +1306,14 @@ async def login(
     account: BookingAccountConfig,
     logger: logging.Logger,
 ) -> None:
+    blocked_until = login_rejection_blocked_until(account)
+    if blocked_until is not None:
+        raise AuthenticationError(
+            "The site rejected these credentials earlier; skipping the login until "
+            f"{blocked_until.astimezone(ZoneInfo(config.timezone_name)):%Y-%m-%d %H:%M} "
+            "or until the password is changed, to avoid an account lockout."
+        )
+
     login_url = derive_login_url(config.booking_url)
     logger.info("Opening login page: %s", login_url)
     await page.goto(login_url, wait_until="domcontentloaded")
@@ -1104,16 +1328,33 @@ async def login(
         return
 
     logger.info("Logging in as %s", account.username)
-    username_input = page.get_by_placeholder("Enter your email")
-    password_input = page.get_by_placeholder("Enter your password")
+    username_input = get_login_email_input(page)
+    password_input = get_login_password_input(page)
 
     await username_input.wait_for(state="visible")
     await username_input.fill(account.username)
     await password_input.fill(account.password)
-    submit_button = page.get_by_role("button", name="Login", exact=True)
+    submit_button = get_login_submit_button(page)
     await submit_button.click()
     await page.wait_for_load_state("networkidle")
-    entrypoint = await wait_for_booking_entrypoint(page, config, logger)
+    try:
+        entrypoint = await wait_for_booking_entrypoint(page, config, logger)
+    except AuthenticationError:
+        try:
+            record_login_rejection(account)
+        except OSError as exc:
+            logger.warning("Could not record the rejected login: %s", exc)
+        logger.error(
+            "The site rejected the login for %s; automatic logins with this password "
+            "are paused for %d hours or until the password is changed.",
+            account.username,
+            LOGIN_REJECTION_BLOCK_HOURS,
+        )
+        raise
+    try:
+        clear_login_rejection(account)
+    except OSError as exc:
+        logger.warning("Could not clear an earlier login rejection: %s", exc)
     logger.info("Login successful via %s state.", entrypoint)
     logger.info("Login successful.")
 
@@ -1245,7 +1486,9 @@ async def select_target_date_from_calendar(
     logger: logging.Logger,
 ) -> None:
     logger.info("Selecting date from calendar for %s", format_date_for_site(target_date))
-    await page.get_by_role("button", name="Open calendar").click()
+    await page.get_by_role(
+        "button", name=re.compile(r"open\s+calendar", re.IGNORECASE)
+    ).first.click()
 
     month_year_pattern = re.compile(
         rf"{target_date.strftime('%B')}\s+{target_date.year}",
@@ -1422,10 +1665,10 @@ async def wait_for_available_spaces_content(
         page.locator("svg[role='progressbar'], [role='progressbar']"),
     ]
     content_patterns = (
-        re.compile(r"Jubilee Court", re.IGNORECASE),
-        re.compile(r"Book now", re.IGNORECASE),
-        re.compile(r"This slot is unavailable", re.IGNORECASE),
-        re.compile(r"Available to book from", re.IGNORECASE),
+        re.compile(r"Jubilee\s+Court", re.IGNORECASE),
+        re.compile(r"Book\s+now", re.IGNORECASE),
+        re.compile(r"This\s+slot\s+is\s+unavailable", re.IGNORECASE),
+        re.compile(r"Available\s+to\s+book\s+from", re.IGNORECASE),
     )
 
     while asyncio.get_running_loop().time() < deadline:
@@ -1461,7 +1704,7 @@ async def wait_for_available_spaces_content(
 
         if not spinner_visible:
             slot_card_candidates = page.locator("article, section, li, div").filter(
-                has_text=re.compile(r"Jubilee Court", re.IGNORECASE)
+                has_text=re.compile(r"Jubilee\s+Court", re.IGNORECASE)
             )
             if await slot_card_candidates.count():
                 logger.info("Detected slot card candidates after spinner disappeared.")
@@ -1680,7 +1923,18 @@ async def prepare_badminton_search_form(
     await activity_field.wait_for(state="visible")
     await activity_field.click()
     await activity_field.fill("badminton")
-    await page.get_by_role("option", name="Select Badminton option").click()
+    # The option used to be named "Select Badminton option"; since 2026-12-07 it
+    # is plain "Badminton". Match it exactly so club sessions such as
+    # "A U Colours Badminton" are never chosen.
+    badminton_option = (
+        page.get_by_role(
+            "option",
+            name=re.compile(r"^\s*select\s+badminton\s+option\s*$", re.IGNORECASE),
+        )
+        .or_(page.get_by_role("option", name=re.compile(r"^\s*badminton\s*$", re.IGNORECASE)))
+        .first
+    )
+    await badminton_option.click()
 
     await set_target_date(page, target_date, logger)
     await try_select_starting_from(page, account.search_window_times, logger)
@@ -1691,7 +1945,11 @@ async def submit_badminton_search(
     config: AppConfig,
     logger: logging.Logger,
 ) -> None:
-    search_button = page.get_by_role("button", name="Search for activities")
+    search_button = (
+        page.get_by_role("button", name=re.compile(r"search\s+for\s+activities", re.IGNORECASE))
+        .or_(page.locator("#submit-filters-btn"))
+        .first
+    )
     logger.info("Timing milestone | dispatching booking search click.")
     await search_button.click()
     await page.wait_for_load_state("networkidle")
@@ -1778,7 +2036,27 @@ async def list_visible_bookable_slots(
 
 
 async def find_final_book_button(page: Page) -> Locator:
-    return page.get_by_role("button", name=build_final_confirmation_pattern()).first
+    by_id = page.locator(FINAL_BOOK_BUTTON_SELECTOR)
+    by_legacy_name = page.get_by_role("button", name=build_final_confirmation_pattern())
+    return by_id.or_(by_legacy_name).first
+
+
+async def read_final_book_button_text(button: Locator) -> str:
+    """Return the button's label plus its aria-describedby text (price lives there)."""
+
+    try:
+        text = await button.evaluate(
+            """(el) => {
+                const ids = (el.getAttribute('aria-describedby') || '').split(/\\s+/);
+                const described = ids
+                    .map((id) => (id && document.getElementById(id)?.textContent) || '')
+                    .join(' ');
+                return [el.getAttribute('aria-label') || '', el.innerText || '', described].join(' ');
+            }"""
+        )
+    except PlaywrightError:
+        return ""
+    return " ".join(str(text or "").split())
 
 
 async def log_post_confirmation_state(
@@ -2274,6 +2552,30 @@ async def complete_pending_zero_price_basket_checkout(
     )
 
 
+EMPTY_BASKET_TEXT = "there are no items in the basket"
+
+
+def empty_basket_message_detected(body_text: str) -> bool:
+    return EMPTY_BASKET_TEXT in " ".join(body_text.split()).lower()
+
+
+async def wait_for_confirmed_empty_basket(page: Page, timeout_ms: int = 8_000) -> bool:
+    """True only when the basket shows no items and the site's empty message."""
+
+    deadline = asyncio.get_running_loop().time() + timeout_ms / 1000
+    while True:
+        if await page.locator(".basket-item").count():
+            return False
+        if empty_basket_message_detected(await read_page_body_text(page, 2_000)):
+            return True
+        if asyncio.get_running_loop().time() >= deadline:
+            raise BasketRecoveryError(
+                "The basket page showed neither basket items nor the empty-basket "
+                "message; refusing to assume it is empty."
+            )
+        await page.wait_for_timeout(250)
+
+
 async def recover_pending_basket_booking(
     page: Page,
     slot: SlotPreference,
@@ -2364,8 +2666,10 @@ async def resume_pending_basket_booking_after_login(
             )
 
         await page.locator("body").wait_for(state="visible", timeout=10_000)
-        basket_item_count = await page.locator(".basket-item").count()
-        if basket_item_count == 0:
+        # Only trust "empty" once the site says so: the item list renders
+        # asynchronously, and a premature "empty" could let the account book a
+        # second slot while the first one is still waiting in the basket.
+        if await wait_for_confirmed_empty_basket(page):
             logger.warning(
                 "The unfinished basket item for %s is no longer present; resuming "
                 "the normal slot priority from the incomplete phase.",
@@ -2546,9 +2850,10 @@ async def try_book_slot(
     initial_button = await get_visible_slot_button(page, slot)
     if initial_button is None:
         logger.info(
-            "Slot button not found for %s using 12-hour label %s",
+            "Slot button not found for %s (labels %s / %s)",
             slot.label,
             format_time_for_button_label(slot.start_time),
+            slot.start_time,
         )
         return None
 
@@ -2576,6 +2881,13 @@ async def try_book_slot(
     try:
         await final_button.wait_for(state="visible", timeout=15_000)
     except PlaywrightTimeoutError:
+        if booking_overlap_detected(await read_page_body_text(page)):
+            await close_open_slot_panel(page, slot, logger)
+            raise ExistingBookingError(
+                f"The site reports that this account already has a booking at "
+                f"{slot.start_time} on {format_date_for_site(target_date)}; "
+                "not booking another slot for that date."
+            )
         recovered_outcome = await recover_basket_state_if_present(
             page,
             slot,
@@ -2596,6 +2908,23 @@ async def try_book_slot(
             await close_open_slot_panel(page, slot, logger)
             return "unconfirmed"
         raise
+
+    final_button_text = await read_final_book_button_text(final_button)
+    logger.info(
+        "Final booking button for %s: %s",
+        slot.label,
+        final_button_text or "(no readable label)",
+    )
+    paid_amounts = nonzero_prices_in_text(final_button_text)
+    if paid_amounts:
+        logger.warning(
+            "The final booking button for %s shows a non-zero price (£%s); refusing "
+            "to book a paid slot and continuing to the next preference.",
+            slot.label,
+            ", £".join(paid_amounts),
+        )
+        await close_open_slot_panel(page, slot, logger)
+        return "unconfirmed"
 
     lease_error_baseline = await read_lease_creation_error_count(page)
     if lease_error_baseline is None:
@@ -3628,6 +3957,13 @@ async def run_account_booking(
                 )
                 await asyncio.sleep(ACCOUNT_RETRY_DELAY_SECONDS)
                 continue
+            except ExistingBookingError as exc:
+                progress.terminal_detail = (
+                    "The account already holds a booking on this date, so no "
+                    "further slot was booked."
+                )
+                logger.warning("Booking skipped: %s", exc)
+                return 0
             except (
                 AccessBlockerError,
                 AuthenticationError,
@@ -3790,6 +4126,44 @@ def confirmed_bookings_for_target(
         for booking in collect_confirmed_bookings(logs_dir)
         if booking.booking_date == target_date
     )
+
+
+def live_verified_bookings_for_target(
+    target_date: date,
+    *,
+    state_path: Path | None = None,
+) -> tuple[ConfirmedBooking, ...]:
+    """Bookings for one date that booking_live.py last saw on My bookings.
+
+    A stale entry only ever errs towards not booking: it either still exists or
+    the owner cancelled it, and a cancelled date must not be rebooked either.
+    """
+
+    state_path = state_path or LIVE_BOOKING_STATE_FILE
+    if not state_path.is_file():
+        return ()
+    try:
+        payload = json.loads(state_path.read_text(encoding="utf-8"))
+        bookings: list[ConfirmedBooking] = []
+        for raw_account in payload.get("accounts", []):
+            if raw_account.get("status") != "verified":
+                continue
+            for raw in raw_account.get("bookings", []):
+                if date.fromisoformat(raw["booking_date"]) != target_date:
+                    continue
+                bookings.append(
+                    ConfirmedBooking(
+                        booking_date=target_date,
+                        account_label=str(raw["account_label"]),
+                        start_time=str(raw["start_time"]),
+                        court_number=int(raw["court_number"]),
+                        recipient=normalize_booking_recipient(raw.get("recipient")),
+                        source="live",
+                    )
+                )
+    except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+        return ()
+    return tuple(bookings)
 
 
 def select_retry_accounts(
@@ -3992,52 +4366,55 @@ async def run_booking(
             format_date_for_site(coordinator_target_date),
             ", ".join(account.label for account in opted_out_accounts),
         )
-    earlier_confirmations: tuple[ConfirmedBooking, ...] = ()
+    # One slot per account per date: every run (midnight, retries and manual
+    # runs) skips accounts that already hold a booking for the target date,
+    # whether it was recorded in our logs or seen on the site's My bookings.
+    earlier_confirmations = (
+        *confirmed_bookings_for_target(coordinator_target_date),
+        *live_verified_bookings_for_target(coordinator_target_date),
+    )
+    earlier_confirmations = tuple(
+        booking
+        for booking in earlier_confirmations
+        if not booking_belongs_to_date_opt_out(
+            booking,
+            opted_out_accounts,
+        )
+    )
+    original_accounts = config.accounts
+    remaining_accounts = select_retry_accounts(
+        original_accounts,
+        earlier_confirmations,
+    )
+    skipped_labels = [
+        account.label
+        for account in original_accounts
+        if account not in remaining_accounts
+    ]
+    config = replace(config, accounts=remaining_accounts)
     if retry_missing:
-        earlier_confirmations = confirmed_bookings_for_target(
-            coordinator_target_date,
-        )
-        earlier_confirmations = tuple(
-            booking
-            for booking in earlier_confirmations
-            if not booking_belongs_to_date_opt_out(
-                booking,
-                opted_out_accounts,
-            )
-        )
-        original_accounts = config.accounts
-        retry_accounts = select_retry_accounts(
-            original_accounts,
-            earlier_confirmations,
-        )
-        skipped_labels = [
-            account.label
-            for account in original_accounts
-            if account not in retry_accounts
-        ]
-        config = replace(config, accounts=retry_accounts)
         logger.info(
             "Scheduled retry mode is active for target date %s.",
             format_date_for_site(coordinator_target_date),
         )
-        logger.info(
-            "Already confirmed account slots skipped: %s",
-            ", ".join(skipped_labels) or "none",
-        )
-        seed_coordinator_with_confirmed_bookings(
-            coordinator,
-            earlier_confirmations,
-        )
+    logger.info(
+        "Already confirmed account slots skipped: %s",
+        ", ".join(skipped_labels) or "none",
+    )
+    seed_coordinator_with_confirmed_bookings(
+        coordinator,
+        earlier_confirmations,
+    )
 
     logger.info(
         "Configured booking accounts: %s",
         ", ".join(account.label for account in config.accounts) or "none",
     )
     if not config.accounts:
-        if retry_missing and earlier_confirmations:
+        if skipped_labels:
             logger.info(
                 "Every enabled account slot already has a confirmed booking for %s; "
-                "the retry exits without opening a browser.",
+                "this run exits without opening a browser.",
                 format_date_for_site(coordinator_target_date),
             )
         else:
@@ -4101,7 +4478,40 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.prewarm_retry and not args.retry_missing:
         parser.error("--prewarm-retry requires --retry-missing")
-    return asyncio.run(
+    signal.signal(signal.SIGALRM, _hard_exit_after_limit)
+    signal.alarm(RUN_TIME_LIMIT_SECONDS + HARD_EXIT_GRACE_SECONDS)
+    try:
+        return asyncio.run(_run_with_time_limit(args))
+    finally:
+        signal.alarm(0)
+
+
+def _hard_exit_after_limit(signum, frame) -> None:  # noqa: ARG001 - signal API
+    logging.getLogger("book_badminton").error(
+        "Booking run did not finish within %ss even after cancellation; exiting "
+        "so the cron lock is released.",
+        RUN_TIME_LIMIT_SECONDS + HARD_EXIT_GRACE_SECONDS,
+    )
+    logging.shutdown()
+    os._exit(124)
+
+
+async def _run_with_time_limit(args: argparse.Namespace) -> int:
+    try:
+        return await asyncio.wait_for(
+            _run_booking_from_args(args),
+            timeout=RUN_TIME_LIMIT_SECONDS,
+        )
+    except asyncio.TimeoutError:
+        logging.getLogger("book_badminton").error(
+            "Booking run exceeded %ss and was cancelled.",
+            RUN_TIME_LIMIT_SECONDS,
+        )
+        return 1
+
+
+async def _run_booking_from_args(args: argparse.Namespace) -> int:
+    return await (
         run_booking(
             retry_missing=args.retry_missing,
             prewarm_retry=args.prewarm_retry,
